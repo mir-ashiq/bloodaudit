@@ -167,8 +167,18 @@ pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
         out.push("  granted    ${caps_text(p.granted.caps)}${how}")
         if p.over_granted.len() != 0 { out.push("  unused     ${caps_text(p.over_granted)} granted but not used by its code; removing them from package.blood shrinks what it could do") }
     }
+    // One line per capability, service and layer; the definitions behind it are counted.
+    let seen: Vec<str> = []
+    let counts: Vec<u64> = []
     for i in p.declared.indirect.clone() {
-        out.push("  indirect   .${bloodaudit.caps.Cap.word(i.cap)} through ${i.service}, whose layer ${i.layer} (${i.package}) needs it")
+        let key = "${bloodaudit.caps.Cap.word(i.cap)}\u{1}${i.service}\u{1}${i.layer}\u{1}${i.package}"
+        let k: u64 = seen.len()
+        for j in 0..seen.len() { if seen[j] == key { k = j } }
+        if k == seen.len() { seen.push(key); counts.push(1) } else { counts[k] += 1 }
+    }
+    for k in 0..seen.len() {
+        let parts = seen[k].split("\u{1}")
+        out.push("  indirect   .${parts[0]} through ${parts[1]}, whose layer ${parts[2]} (${parts[3]}) needs it (${counts[k]} definition${if counts[k] == 1 { "" } else { "s" }})")
     }
     for d in p.declared.demands.clone() {
         let layers = ["${l.layer} (${l.package}) needs ${if l.caps.len() == 0 { "nothing" } else { caps_text(l.caps) }}" for l in d.layers.clone()]

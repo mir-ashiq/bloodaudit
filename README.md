@@ -137,6 +137,13 @@ asks its caller to provide, resolved through every layer of that service in the 
 dependency closure; packages that declare more than they are granted (which the compiler
 refuses); and packages that could not be analyzed.
 
+**Grants nothing uses.** `scan` marks a package `over-granted` when its grant holds a
+capability that no `needs` row names and no derived service it names needs
+(`std.sys.TlsRoots`, for example, is conferred by `.Fs`). No such claim is made for a
+package that runs native code or applies another deriver. The compiler may still demand
+a grant when locking, so treat `unused` as a question for the package's maintainer, not
+as a safe removal.
+
 **Ways of hiding access that do not work.** Each was written against the 0.0.28 compiler
 and is kept as a fixture (`fixtures/apps/tricks`):
 
@@ -153,9 +160,10 @@ and is kept as a fixture (`fixtures/apps/tricks`):
 - a manifest that claims a wider `caps` than the grant: the compiler refuses to lock
   the project (`CapEscalation`), and bloodaudit reports it the same way.
 
-**Cannot detect:** what native code does; what a deriver generates (the deriver is named,
-and for one outside the standard library bloodaudit withholds its "granted but unused"
-claim, because generated code may use a grant without a `needs` row); access through a
+**Cannot detect:** what native code does; what a deriver generates (every deriver is
+named; for any deriver other than the compiler's own trait derives — `Copy, Eq, Ord,
+Hash, Show, Default` — bloodaudit withholds its "granted but unused" claim, because
+generated code may use a grant without a `needs` row); access through a
 service no layer in the closure implements (reported as a *demand*, with no capability);
 a dependency whose sources were never fetched; what happens at runtime inside the layers
 *you* write, except that their `needs` are read like any other source; a dependency that

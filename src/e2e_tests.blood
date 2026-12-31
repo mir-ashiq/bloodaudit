@@ -378,3 +378,23 @@ test "e2e: every way of hiding access is visible in the report" {
         assert c.violations.len() == 5
     }
 }
+
+test "e2e: a derived service uses a grant that no needs row names" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, json, _) = scan("grants", true)?
+        assert code == EXIT_OK
+        let r = report_of(json)?
+        // TlsRoots is conferred by .Fs alone, so the grant is in use.
+        let roots = pkg(r, "roots")
+        assert roots.over_granted == [] && words(roots.declared.caps) == [] && roots.declared.derived == ["std.sys.TlsRoots"]
+        // Poll is conferred by .Net too: either grant may be the one in use, so neither is
+        // called unused.
+        let poller = pkg(r, "poller")
+        assert poller.over_granted == [] && poller.declared.derived == ["std.sys.Poll"]
+        // A grant nothing names and no service needs is the one that is unused.
+        let quiet = pkg(r, "quiet")
+        assert words(quiet.over_granted) == ["Clock"]
+        let (code, out, _) = scan("grants", false)?
+        assert code == EXIT_OK && out.contains("unused     .Clock granted but not used by its code") && out.contains("unused     .Fs") == false
+    }
+}

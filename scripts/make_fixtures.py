@@ -122,6 +122,8 @@ Run a fixture from the project root:
 | `allcaps 1.0.0` | one function per capability word, plus `std.sys.Dns`, `std.sys.Unix`, `std.sys.Threads`, `std.os.Libc` | ten capabilities plus `Ffi` |
 | `composite 1.0.0` | `layer Both = { Timed, Config }` and a function needing `Both` | declared `.Clock .Env` |
 | `sneaky 1.0.0` | needs rows for `Fs` and `Net`; the app grants `.Net` | `beyond_grant: [.Fs]`, so `scan` exits 1 |
+| `roots 1.0.0` | `load` needs `std.sys.TlsRoots`, which `.Fs` alone confers | with a grant of `.Fs`: nothing unused |
+| `poller 1.0.0` | `wait` needs `std.sys.Poll`, which `.Net`, `.Fs` or three other capabilities confer | with a grant of `.Fs .Net`: nothing called unused, since either may be the one in use |
 | `climber 1.0.0` | pure code, but its own `package.blood` says `caps: [.Net, .Fs]`; the app grants `.Net` | `beyond_grant: [.Fs]` with the `CapEscalation` note: the compiler refuses to build it |
 | `hidden 1.0.0` | a closure needing `Net`, `needs { std.os.Argv }`, `provide { std.sys.Net.Live }`, `@derive(http.Api)`, cap-free observations, a trait with a generic function, a service operation with a `needs` row | declared `.Net .Db .Ffi`, implicit `thread_id heap_counters step_counter platform`, deriver `http.Api` named in the notes, no "unused grant" claim |
 
@@ -132,6 +134,7 @@ Run a fixture from the project root:
 | `basic` | netprobe 0.1.0, quiet, relay, composite, hosts; the app provides `Disk: relay.Store needs { std.sys.Fs }` | 0 | complete, nothing beyond its grant; relay shows indirect `.Fs` |
 | `upgraded` | `basic` 0.2.0 with netprobe 0.2.0 and a grant of `.Net .Fs` | 0 | the project to compare against a `basic` baseline: `diff` exits 1 |
 | `kitchen` | allcaps (allow_ffi), native (allow_ffi), tick, sneaky, climber | 1 | sneaky's code and climber's manifest claim `.Fs` beyond their grant |
+| `grants` | roots (grant `.Fs`), poller (grant `.Fs .Net`), quiet (grant `.Clock`) | 0 | a derived service uses a grant without a row naming it; only the grant no service needs is called unused (quiet's `.Clock`) |
 | `tricks` | the `hidden` package with a grant of `.Fs .Net .Db` and `allow_ffi` | 0 | every hiding trick is visible in the report |
 | `cycle` | loop | 0 | a cycle between services is followed once; nothing is unknown |
 | `unfetched` | netprobe pinned to a hash that is not in the cache | 4 | sources not available |
@@ -445,6 +448,18 @@ pub fn main() -> () {
     app("tricks", [{"name": "hidden", "caps": ["Fs", "Net", "Db"], "allow_ffi": True}],
         [E("hidden", "1.0.0", hash=hidden, caps=["Fs", "Net", "Db"], allow_ffi=True)])
 
+    # Derived services: a granted capability can be in use with no row naming it.
+    roots = package("roots", "1.0.0", '    src: "src"\n    caps: [.Fs]\n', {
+        "src/r.blood": '''namespace roots
+
+pub fn load() needs { std.sys.TlsRoots } { () }
+'''})
+    poller = package("poller", "1.0.0", '    src: "src"\n    caps: [.Net]\n', {
+        "src/p.blood": '''namespace poller
+
+pub fn wait() needs { std.sys.Poll } { () }
+'''})
+
     # A manifest that claims more than the grant: the compiler refuses (CapEscalation).
     climber = package("climber", "1.0.0", '    src: "src"\n    caps: [.Net, .Fs]\n', {
         "src/c.blood": '''namespace climber
@@ -466,6 +481,9 @@ pub fn plain() -> u64 { 1 }
         E("sneaky", "1.0.0", hash=sneaky, caps=["Net"]),
         E("climber", "1.0.0", hash=climber, caps=["Net"]),
     ])
+
+    app("grants", [{"name": "roots", "caps": ["Fs"]}, {"name": "poller", "caps": ["Fs", "Net"]}, {"name": "quiet", "caps": ["Clock"]}],
+        [E("roots", "1.0.0", hash=roots, caps=["Fs"]), E("poller", "1.0.0", hash=poller, caps=["Fs", "Net"]), E("quiet", "1.0.0", hash=quiet, caps=["Clock"])])
 
     # A dependency whose services form a cycle: unknown, never safe.
     app("cycle", [{"name": "loop", "caps": []}], [E("loop", "1.0.0", hash=loop_, caps=[])])

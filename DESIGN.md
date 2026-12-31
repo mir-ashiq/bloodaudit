@@ -86,8 +86,13 @@ From these the report derives:
 - `implicit`: host access that needs no capability: `timer` for `std.perf.now_ns`,
   `thread_id`, `heap_counters` (`std.perf.heap_allocs`, `heap_bytes`), `step_counter`
   (`std.perf.steps`) and `platform` (`std.os.target_os`, `std.os.linux`).
-- `derivers`: every `@derive(..)` applied outside test files. One from outside the
-  standard library emits code this reader never sees, so `over_granted` is withheld.
+- `derivers`: every `@derive(..)` applied outside test files. Any deriver other than the
+  compiler's own trait derives (`Copy, Eq, Ord, Hash, Show, Default`) emits code this
+  reader never sees, so `over_granted` is withheld and the deriver is named in a note.
+- `over_granted`: granted capabilities that no `needs` row names and no derived service
+  the package names needs. A derived service is conferred by any of its bases, so when a
+  package names one, every granted base of it counts as in use; `tls` names
+  `std.sys.TlsRoots`, which `.Fs` confers, and its `.Fs` grant is not called unused.
 - `ffi`: native symbols, C sources, archives and `extern` services declared.
 
 Local packages differ from fetched ones. A fetched package with no `caps` gets none; a
@@ -324,9 +329,9 @@ is for a project that has read the native code it links.
 1. **Generated code.** Bodies produced by `@derive` or `std.meta` at compile time are not
    in the source text. A dependency can offer a deriver whose output has broad `needs`.
    The generated code lands in the application's package and runs with its authority.
-   bloodaudit records every deriver a package applies in `derivers`, names each one from
-   outside the standard library in a note, and for such a package makes no `over_granted`
-   claim, because generated code may use a grant without a `needs` row.
+   bloodaudit records every deriver a package applies in `derivers`, names each one other
+   than the compiler's six trait derives in a note, and for such a package makes no
+   `over_granted` claim, because generated code may use a grant without a `needs` row.
 2. **Native behavior.** `ffi` is reported as native and unknown. What the native code
    does is not analyzed.
 3. **Caller-passed authority.** A provided layer runs with the caller's authority.
@@ -364,7 +369,7 @@ is for a project that has read the native code it links.
 
 What was run, and what it showed (Blood 0.0.28, 2026-12-31):
 
-- `blood check`, `blood test` and `blood lint` are clean: 125 tests, 0 lint findings.
+- `blood check`, `blood test` and `blood lint` are clean: 126 tests, 0 lint findings.
 - **Unit and property tests** for the data-expression reader (arbitrary bytes never
   trap), the lexer (no string or comment form leaks a token; whitespace never changes
   tokens), the declaration extractor, the resolver (resolved capabilities are canonical
@@ -410,7 +415,13 @@ What was run, and what it showed (Blood 0.0.28, 2026-12-31):
   `User`), so nothing to read. No route produced a false safe verdict. The one result
   of this round that changed behaviour beyond classification: `allow_timer: false`
   used to pass a package reading `std.perf.steps`, a counter as good as a clock for a
-  side channel; it now refuses every counter.
+  side channel; it now refuses every counter. Running the finished tool on the real
+  project again showed three faults a fixture had not: `@derive(Copy)` and `@derive(Eq)`
+  (the compiler's own derives, written without `std.`) were taken for third-party
+  derivers, which suppressed `over_granted` for almost every package; a package naming
+  `std.sys.TlsRoots` was told its `.Fs` grant was unused although `.Fs` is what confers
+  that service; and the human output repeated one `indirect` line per definition and one
+  native source per build target. All three are fixed and pinned by `fixtures/apps/grants`.
 
 Not verified: anything but Blood 0.0.28; Windows and macOS (only Linux x86_64 was
 used); projects with `.Git` dependencies (the reader handles the shape, and a local

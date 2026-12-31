@@ -197,9 +197,9 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     let indirect_caps = r.indirect_caps()
     let ffi = ffi_out(n.manifest, r.clone())
     let derivers = bloodaudit.scan.sort_strings(f.derivers)
-    // A deriver that is not from the standard library emits code this reader never sees.
+    // A deriver other than the compiler's own trait derives emits code this reader never sees.
     let generated: Vec<str> = []
-    for d in derivers { if !d.starts_with("std.") { generated.push(d.clone()) } }
+    for d in derivers { if !bloodaudit.scan.builtin_deriver(d) { generated.push(d.clone()) } }
     // Only what the package declares itself is bounded by its grant: the compiler refuses
     // code whose needs exceed `caps`. Access through a service the caller provides is the
     // caller's authority and is reported as indirect, never as beyond the grant.
@@ -220,8 +220,22 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
             .None => ()
         }
         beyond = bloodaudit.caps.union(beyond, claimed_over)
+        // A derived service (`std.sys.Poll`, `TlsRoots`, ...) is conferred by any one of its
+        // bases and names none of them in a needs row: `tls` needs `TlsRoots`, which `.Fs`
+        // confers. A granted base of a service the package names may therefore be in use,
+        // and when several are granted nothing can say which, so none of them is called unused.
+        let used = r.direct.clone()
+        for d in r.derived.clone() {
+            match bloodaudit.caps.derived_bases(d) {
+                .Some(bases) => {
+                    let held = bloodaudit.caps.minus(bases, bloodaudit.caps.minus(bases, n.granted.caps))
+                    used = bloodaudit.caps.union(used, held)
+                },
+                .None => ()
+            }
+        }
         // With a third-party deriver, code that is not in the source may use a grant.
-        if ffi is .None && generated.len() == 0 { over = bloodaudit.caps.minus(n.granted.caps, r.direct) }
+        if ffi is .None && generated.len() == 0 { over = bloodaudit.caps.minus(n.granted.caps, used) }
     }
     let notes: Vec<str> = []
     if n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Direct || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Transitive || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.TestOnly {
@@ -298,16 +312,24 @@ priv fn demand_out(move demands: Vec<bloodaudit.scan.Demand>) -> Vec<DemandOut> 
     out
 }
 
+/// A sorted list with each name once.
+fn once(move xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in move xs { if !out.contains(x.clone()) { out.push(x) } }
+    out
+}
+
 priv fn ffi_out(m: Option<bloodaudit.manifest.PackageManifest>, move r: bloodaudit.scan.Resolved) -> Option<FfiOut> {
     let o = FfiOut { symbols: [], c_sources: [], libs: [], archive_urls: [], extern_services: [], uses_libc: r.uses_libc, uses_unsafe: r.uses_unsafe }
     match m {
         .Some(pm) => match pm.ffi {
             .Some(f) => {
-                o.symbols = bloodaudit.scan.sort_strings(f.symbols)
-                o.c_sources = bloodaudit.scan.sort_strings(f.c_sources)
-                o.libs = bloodaudit.scan.sort_strings(f.libs)
+                // One list over every build target, each name once.
+                o.symbols = once(bloodaudit.scan.sort_strings(f.symbols))
+                o.c_sources = once(bloodaudit.scan.sort_strings(f.c_sources))
+                o.libs = once(bloodaudit.scan.sort_strings(f.libs))
                 for a in f.archives { o.archive_urls.push(a.url.clone()) }
-                o.archive_urls = bloodaudit.scan.sort_strings(o.archive_urls)
+                o.archive_urls = once(bloodaudit.scan.sort_strings(o.archive_urls))
             }
             .None => ()
         },

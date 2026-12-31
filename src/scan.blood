@@ -77,6 +77,14 @@ pub fn list_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
 /// package, with no capability and no needs row (verified against 0.0.28).
 pub const IMPLICITS: Vec<str> = ["timer", "thread_id", "heap_counters", "step_counter", "platform"]
 
+/// The `@derive` targets the compiler provides for the prelude traits (the language
+/// reference of 0.0.28 lists `Copy, Eq, Ord, Hash, Show, Default`). They write trait impls
+/// with no `needs`. Any other deriver emits code this reader does not read.
+pub fn builtin_deriver(name: str) -> bool {
+    name == "Copy" || name == "Eq" || name == "Ord" || name == "Hash" || name == "Show" || name == "Default"
+        || name == "std.Copy" || name == "std.Eq" || name == "std.Ord" || name == "std.Hash" || name == "std.Show" || name == "std.Default"
+}
+
 /// The `implicit` word for an observed call, or "" when the name is not one of them.
 pub fn observe_word(name: str) -> str {
     if name == "std.perf.now_ns" { "timer" } else if name == "std.perf.thread_id" { "thread_id" }
