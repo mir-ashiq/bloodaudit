@@ -50,6 +50,36 @@ pub fn pretty(json: str) -> str {
 
 fn indent(depth: u64) -> str { std.text.repeat("  ", depth) }
 
+/// The inverse of [[pretty]]: drop every newline and indentation and the space after a
+/// colon outside strings. Used by the tests to prove that pretty printing only adds whitespace.
+pub fn compact(json: str) -> str {
+    let parts: Vec<str> = []
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    let n = json.len()
+    while i < n {
+        let c = json.byte(i)
+        if in_str {
+            parts.push(json[i..i + 1].clone())
+            if esc { esc = false } else if c == '\\' { esc = true } else if c == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            parts.push("\"")
+        } else if c == '\n' || c == ' ' {
+            // Skip, except the space after a colon inside a string (handled above).
+            ()
+        } else {
+            parts.push(json[i..i + 1].clone())
+        }
+        i += 1
+    }
+    std.text.join(parts, "")
+}
+
 /// `.Fs .Net`, or `(none)`.
 pub fn caps_text(caps: Vec<bloodaudit.caps.Cap>) -> str {
     let parts = [".${w}" for w in bloodaudit.caps.words(caps)]

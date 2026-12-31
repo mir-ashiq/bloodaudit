@@ -5,6 +5,7 @@
 namespace bloodaudit.policy
 
 /// The rule for one named package, used instead of the policy's defaults.
+@derive(std.Eq)
 pub struct DepRule { pub name: str, pub caps: Vec<bloodaudit.caps.Cap>, pub allow_ffi: bool, pub unlimited: bool }
 
 pub struct bloodaudit.policy.Policy {

@@ -1,0 +1,281 @@
+/// Unit tests for the report model, diff, policy, why's call graph and the renderer,
+/// built from report values directly so each rule is tested in isolation.
+namespace bloodaudit
+
+/// A package report with the given facts and nothing else.
+pub fn mk(name: str, version: str, move granted: Vec<bloodaudit.caps.Cap>, move declared: Vec<bloodaudit.caps.Cap>, move indirect: Vec<bloodaudit.caps.Cap>) -> bloodaudit.report.PackageOut {
+    bloodaudit.report.PackageOut {
+        name: name.clone(), version: version.clone(), kind: "direct", local: false,
+        source: bloodaudit.report.SourceOut { kind: "blood", url: "", rev: "", git_ref: "", hash: "", path: "" },
+        via: [["app", name.clone()]],
+        granted: bloodaudit.report.GrantedOut { unlimited: false, caps: granted, allow_ffi: false, allow_callbacks: [], test_caps: [], unlocked: false, grant_via: [] },
+        declared: bloodaudit.report.DeclaredOut { status: "ok", caps: declared, indirect: [], indirect_caps: indirect, demands: [], in_tests: [], unknown: [] },
+        ffi: Option<bloodaudit.report.FfiOut>.None, implicit: [], has_main: false, beyond_grant: [], over_granted: [], notes: [],
+    }
+}
+
+fn report_with(move packages: Vec<bloodaudit.report.PackageOut>) -> bloodaudit.report.Report {
+    bloodaudit.report.Report {
+        schema: 1, tool: bloodaudit.report.TOOL,
+        root: bloodaudit.report.RootOut { name: "app", version: "0.1.0" }, toolchain_pin: "", complete: true, problems: [], packages,
+    }
+}
+
+fn kinds(d: bloodaudit.diff.DiffOut) -> Vec<str> { ["${c.package}:${c.kind}:${std.text.join(bloodaudit.caps.words(c.caps.clone()), ",")}" for c in d.changes.clone()] }
+
+test "diff: a package that gains a grant, a declaration, ffi or the timer adds access" {
+    let base = report_with([mk("a", "1.0.0", [bloodaudit.caps.Cap.Fs], [bloodaudit.caps.Cap.Fs], [])])
+    let cur = report_with([
+        mk("a", "1.0.0", [bloodaudit.caps.Cap.Fs, bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Fs, bloodaudit.caps.Cap.Net], []),
+        mk("b", "2.0.0", [], [], [bloodaudit.caps.Cap.Process]),
+    ])
+    let d = bloodaudit.diff.compare(base, cur)
+    assert d.verdict == "new_access"
+    // Sorted by package, then kind, then capability; a new package's caps are what it reaches.
+    assert std.text.join(kinds(d), " | ") == "a:declared_caps_added:Net | a:granted_caps_added:Net | b:package_added:Process"
+    for k in ["package_added", "granted_caps_added", "allow_ffi_enabled", "callbacks_added", "declared_caps_added", "indirect_caps_added", "implicit_added", "ffi_started", "unlimited_started"] {
+        assert bloodaudit.diff.adds_access(k)
+    }
+    for k in ["package_removed", "version_changed", "granted_caps_removed", "declared_caps_removed", "something_else"] {
+        assert bloodaudit.diff.adds_access(k) == false
+    }
+}
+
+test "diff: removals and version changes are reported but do not add access" {
+    let b = mk("a", "1.0.0", [bloodaudit.caps.Cap.Fs, bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Fs, bloodaudit.caps.Cap.Net], [])
+    let c = mk("a", "1.1.0", [bloodaudit.caps.Cap.Fs], [bloodaudit.caps.Cap.Fs], [])
+    let d = bloodaudit.diff.compare(report_with([b, mk("gone", "0.1.0", [], [], [])]), report_with([c]))
+    assert d.verdict == "clean"
+    assert std.text.join(kinds(d), " | ") == "a:declared_caps_removed:Net | a:granted_caps_removed:Net | a:version_changed: | gone:package_removed:"
+    assert d.changes[2].kind == "version_changed" && d.changes[2].from == "1.0.0" && d.changes[2].to == "1.1.0"
+}
+
+test "diff: implicit access, ffi, callbacks and unlimited are changes" {
+    let b = mk("a", "1.0.0", [], [], [])
+    b.granted.allow_callbacks = ["on_done"]
+    let c = mk("a", "1.0.0", [], [], [])
+    c.implicit = ["timer"]
+    c.ffi = .Some(bloodaudit.report.FfiOut { symbols: ["x"], c_sources: [], libs: [], archive_urls: [], extern_services: [], uses_libc: false, uses_unsafe: false })
+    let d1 = mk("d", "1.0.0", [], [], [])
+    d1.granted.allow_ffi = true
+    let d2 = mk("d", "1.0.0", [], [], [])
+    d2.granted.unlimited = true
+    let d = bloodaudit.diff.compare(report_with([b, mk("d", "1.0.0", [], [], [])]), report_with([c, d2]))
+    // Callbacks that disappear only reduce access and are not a change kind.
+    assert std.text.join(kinds(d), " | ") == "a:ffi_started:Ffi | a:implicit_added: | d:unlimited_started:"
+    assert d.verdict == "new_access"
+    let d2r = bloodaudit.diff.compare(report_with([mk("d", "1.0.0", [], [], [])]), report_with([d1]))
+    assert std.text.join(kinds(d2r), " | ") == "d:allow_ffi_enabled:Ffi"
+}
+
+test "diff: an unknown package in either report makes the verdict incomplete" {
+    let u = mk("ghost", "1.0.0", [], [], [])
+    u.declared.status = "unknown"
+    u.declared.unknown = ["sources not read"]
+    let d = bloodaudit.diff.compare(report_with([mk("a", "1.0.0", [], [], [])]), report_with([u.clone()]))
+    assert d.verdict == "incomplete" && d.incomplete == ["ghost: sources not read"]
+    let d = bloodaudit.diff.compare(report_with([u.clone()]), report_with([mk("a", "1.0.0", [], [], [])]))
+    assert d.verdict == "incomplete" && d.incomplete == ["baseline ghost: sources not read"]
+    // Even when access was also added, the verdict stays incomplete: it is not the whole truth.
+    let d2 = mk("a", "1.0.0", [], [bloodaudit.caps.Cap.Net], [])
+    let d = bloodaudit.diff.compare(report_with([mk("a", "1.0.0", [], [], []), u]), report_with([d2]))
+    // The removed unknown package is still a change, and the added access is still listed.
+    assert d.verdict == "incomplete" && d.changes.len() == 2
+}
+
+test "diff: root and workspace members are never compared" {
+    let r1 = mk("app", "0.1.0", [], [bloodaudit.caps.Cap.Net], [])
+    r1.kind = "root"
+    let m1 = mk("member", "0.1.0", [], [], [])
+    m1.kind = "member"
+    let m2 = mk("member", "0.2.0", [], [bloodaudit.caps.Cap.Ffi], [])
+    m2.kind = "member"
+    let d = bloodaudit.diff.compare(report_with([r1.clone(), m1.clone()]), report_with([m2]))
+    assert d.verdict == "clean" && d.changes == [] && d.incomplete == []
+}
+
+test "policy: defaults grant nothing, rules override, unknown fields and duplicates are refused" {
+    let p = bloodaudit.policy.parse_policy("Audit { }")?
+    assert p.max_caps == [] && p.allow_ffi == false && p.allow_timer == false && p.allow_unlimited == false && p.fail_on_unknown && p.include_tests == false && p.deps == []
+    let p = bloodaudit.policy.parse_policy("/// doc\nAudit {\n    max_caps: [.Fs, .Net]\n    allow_timer: true\n    deps: [Dep { name: \"http\", caps: [.Process] }, Dep { name: \"tls\", allow_ffi: true }]\n}\n")?
+    assert bloodaudit.caps.words(p.max_caps.clone()) == ["Fs", "Net"] && p.allow_timer && !p.allow_ffi && p.deps.len() == 2
+    let a = p.allowance("http")
+    assert bloodaudit.caps.words(a.caps.clone()) == ["Process"] && !a.allow_ffi && a.by_rule
+    let a = p.allowance("tls")
+    assert a.allow_ffi && a.caps == [] && a.by_rule
+    let a = p.allowance("other")
+    assert bloodaudit.caps.words(a.caps.clone()) == ["Fs", "Net"] && a.by_rule == false
+    for bad in ["Audit { max_cap: [.Net] }", "Audit { deps: [Dep { name: \"a\", caps: [] }, Dep { name: \"a\" }] }", "Audit { max_caps: [.Network] }", "Audit { max_caps: \"Net\" }", "Audit { deps: [Dep { caps: [.Net] }] }", "Audit { deps: [Dep { name: \"9x\" }] }", "Policy { }", "{ \"max_caps\": [] }", "Audit { allow_ffi: yes }"] {
+        let r = try { let _ = bloodaudit.policy.parse_policy(bad.clone())?; "" } catch { e => e.what.clone() }
+        assert r.len() != 0
+    }
+}
+
+test "policy: check judges granted and declared access, ffi, callbacks, timer and unlimited" {
+    let pol = bloodaudit.policy.parse_policy("Audit { max_caps: [.Fs] }")?
+    let p = mk("ok", "1.0.0", [bloodaudit.caps.Cap.Fs], [bloodaudit.caps.Cap.Fs], [])
+    let bad = mk("bad", "1.0.0", [bloodaudit.caps.Cap.Fs, bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Process], [bloodaudit.caps.Cap.Db])
+    let native = mk("native", "1.0.0", [bloodaudit.caps.Cap.Fs], [], [])
+    native.ffi = .Some(bloodaudit.report.FfiOut { symbols: ["s"], c_sources: [], libs: [], archive_urls: [], extern_services: [], uses_libc: false, uses_unsafe: false })
+    let cb = mk("cb", "1.0.0", [], [], [])
+    cb.granted.allow_callbacks = ["on_done"]
+    let tick = mk("tick", "1.0.0", [], [], [])
+    tick.implicit = ["timer"]
+    let unl = mk("unl", "1.0.0", [], [], [])
+    unl.granted.unlimited = true
+    let r = bloodaudit.policy.check(pol, report_with([p, bad, native, cb, tick, unl]))
+    assert r.verdict == "fail" && r.incomplete == []
+    assert std.text.join(["${v.package}:${v.rule}" for v in r.violations.clone()], " ") == "bad:cap_not_allowed native:ffi_not_allowed cb:callbacks_not_allowed tick:timer_not_allowed unl:unlimited_not_allowed"
+    // bad: granted Fs and Net, declared Process, indirect Db; allowed Fs -> over = Db, Net, Process.
+    assert bloodaudit.caps.words(r.violations[0].caps.clone()) == ["Net", "Process", "Db"]
+    assert r.violations[0].message == "bad may use .Fs but is granted or uses .Net .Process .Db"
+}
+
+test "policy: a per-package rule and the ffi allowance" {
+    let pol = bloodaudit.policy.parse_policy("Audit { max_caps: [], deps: [Dep { name: \"native\", allow_ffi: true }, Dep { name: \"lib\", caps: [.Net], unlimited: true }] }")?
+    let native = mk("native", "1.0.0", [], [bloodaudit.caps.Cap.Ffi], [])
+    native.ffi = .Some(bloodaudit.report.FfiOut { symbols: ["s"], c_sources: [], libs: [], archive_urls: [], extern_services: [], uses_libc: false, uses_unsafe: false })
+    native.granted.allow_ffi = true
+    let lib = mk("lib", "1.0.0", [], [bloodaudit.caps.Cap.Net], [])
+    lib.granted.unlimited = true
+    let r = bloodaudit.policy.check(pol, report_with([native.clone(), lib.clone()]))
+    assert r.verdict == "pass" && r.violations == []
+    // Without the rule the same packages fail.
+    let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { }")?, report_with([native.clone(), lib.clone()]))
+    assert std.text.join(["${v.package}:${v.rule}" for v in r.violations.clone()], " ") == "native:cap_not_allowed native:ffi_not_allowed lib:cap_not_allowed lib:unlimited_not_allowed"
+}
+
+test "policy: unknown packages are incomplete only when the policy fails on unknown" {
+    let u = mk("ghost", "1.0.0", [], [], [])
+    u.declared.status = "unknown"
+    u.declared.unknown = ["not in the package cache"]
+    let unl = mk("unlocked", "1.0.0", [], [], [])
+    unl.granted.unlocked = true
+    let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { }")?, report_with([u.clone(), unl.clone()]))
+    assert r.verdict == "incomplete" && r.violations == []
+    assert std.text.join(["${i.package}: ${std.text.join(i.reasons.clone(), "; ")}" for i in r.incomplete.clone()], " | ") == "ghost: not in the package cache | unlocked: is not pinned by package.lock"
+    let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { fail_on_unknown: false }")?, report_with([u.clone(), unl.clone()]))
+    assert r.verdict == "pass" && r.incomplete.len() == 2
+    // A violation is still reported next to an unknown package.
+    let bad = mk("bad", "1.0.0", [bloodaudit.caps.Cap.Net], [], [])
+    let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { fail_on_unknown: false }")?, report_with([u.clone(), bad.clone()]))
+    assert r.verdict == "fail" && r.violations.len() == 1 && r.incomplete.len() == 1
+}
+
+test "policy: test-only dependencies are judged only with include_tests, root and members never" {
+    let t = mk("dev", "1.0.0", [bloodaudit.caps.Cap.Net], [], [])
+    t.kind = "test_only"
+    let root = mk("app", "0.1.0", [bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Net], [])
+    root.kind = "root"
+    root.granted.unlimited = true
+    let m = mk("member", "0.1.0", [bloodaudit.caps.Cap.Net], [], [])
+    m.kind = "member"
+    let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { }")?, report_with([root.clone(), m.clone(), t.clone()]))
+    assert r.verdict == "pass" && r.violations == []
+    let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { include_tests: true }")?, report_with([root.clone(), m.clone(), t.clone()]))
+    assert r.verdict == "fail" && r.violations[0].package == "dev"
+}
+
+test "why: call sites match definitions by suffix, bare names only in the caller's namespace" {
+    assert bloodaudit.why.call_matches("helper", "pkg.helper", "pkg")
+    assert bloodaudit.why.call_matches("helper", "pkg.inner.helper", "pkg.inner.sub")
+    assert bloodaudit.why.call_matches("pkg.inner.helper", "pkg.inner.helper", "other")
+    assert bloodaudit.why.call_matches("Type.method", "pkg.Type.method", "pkg")
+    // A bare name in a sibling namespace does not name this definition.
+    assert bloodaudit.why.call_matches("helper", "pkg.inner.helper", "pkg") == false
+    assert bloodaudit.why.call_matches("helper", "pkg.other.helper", "pkg.inner") == false
+    assert bloodaudit.why.call_matches("pkg.helper.extra", "pkg.helper", "pkg") == false
+    assert bloodaudit.why.call_matches("", "pkg.helper", "pkg") == false
+}
+
+test "why: shortest call paths from public functions, at most three, without cycles" {
+    let g = bloodaudit.why.Graph {
+        names: ["p.pub_a", "p.pub_b", "p.mid", "p.leaf", "p.alone", "p.selfish"],
+        callees: [["p.mid", "p.leaf"], ["p.mid"], ["p.leaf"], [], ["p.alone"], ["p.selfish"]],
+        publics: ["p.pub_a", "p.pub_b", "p.selfish"],
+    }
+    let paths = bloodaudit.why.paths_to(g.clone(), "p.leaf")
+    assert std.text.join(["${std.text.join(x.clone(), ">")}" for x in paths.clone()], " ") == "p.pub_a>p.leaf p.pub_a>p.mid>p.leaf p.pub_b>p.mid>p.leaf"
+    assert bloodaudit.why.paths_to(g.clone(), "p.pub_a") == []
+    assert bloodaudit.why.paths_to(g.clone(), "p.selfish") == []
+    assert bloodaudit.why.paths_to(g.clone(), "p.nowhere") == []
+    // A cycle between mid and selfish never loops.
+    let g2 = bloodaudit.why.Graph { names: ["p.pub", "p.mid", "p.back"], callees: [["p.mid"], ["p.back"], ["p.mid"]], publics: ["p.pub"] }
+    assert std.text.join(["${std.text.join(x.clone(), ">")}" for x in bloodaudit.why.paths_to(g2, "p.back").clone()], " ") == "p.pub>p.mid>p.back"
+}
+
+test "why: the call graph is built from the declarations of a package" {
+    let facts = bloodaudit.scan.read_sources_text("p", [
+        ("lib.blood", "namespace p\n\npub fn run() { helper(1) }\npriv fn helper(x: u64) { leaf(x) }\npriv fn leaf(x: u64) { helper(x) }\n"),
+        ("other.blood", "namespace p.q\n\npub fn helper(x: u64) { () }\n"),
+        ("lib_tests.blood", "namespace p\n\npub fn fake() { helper(2) }\n"),
+    ])?
+    let g = bloodaudit.why.callers_of(facts)
+    let names = g.names.clone()
+    // In declaration order: lib.blood before other.blood, each file top to bottom.
+    assert std.text.join(names.clone(), " ") == "p.run p.helper p.leaf p.q.helper"
+    assert std.text.join(g.publics.clone(), " ") == "p.run p.q.helper"
+    let i = pos_of(names, "p.run")
+    assert std.text.join(g.callees[i].clone(), " ") == "p.helper"
+    let i = pos_of(names, "p.helper")
+    // `helper(x)` inside `helper` is a self call and not an edge; `leaf` is.
+    assert std.text.join(g.callees[i].clone(), " ") == "p.leaf"
+    assert std.text.join(["${std.text.join(x.clone(), ">")}" for x in bloodaudit.why.paths_to(g, "p.leaf").clone()], " ") == "p.run>p.helper>p.leaf"
+}
+
+test "render: pretty printing only adds whitespace and keeps strings and empty containers" {
+    let j = "{\"a\":[1,2,{\"b\":\"x\\\"y{}\",\"c\":{},\"d\":[]},null,true,\"\\\"\"]}"
+    let p = bloodaudit.render.pretty(j)
+    assert p.contains("\n  \"a\": [\n    1,\n    2,\n    {\n      \"b\": \"x\\\"y{}\",\n      \"c\": {},\n      \"d\": []\n    },\n    null,\n    true,\n    \"\\\"\"\n  ]\n}")
+    // Removing the newlines, indentation and the space after a colon outside strings gives the input back.
+    let compact = bloodaudit.render.compact(p)
+    assert compact == j
+    assert bloodaudit.render.pretty("\"{}\"") == "\"{}\"" && bloodaudit.render.pretty("") == "" && bloodaudit.render.compact("") == ""
+}
+
+test "render: the scan text explains itself and never hides an unknown package" {
+    let u = mk("ghost", "1.0.0", [], [], [])
+    u.declared.status = "unknown"
+    u.declared.unknown = ["its sources are not in the package cache"]
+    let root = mk("app", "0.1.0", [], [], [])
+    root.kind = "root"
+    root.local = true
+    root.granted.unlimited = true
+    let r = report_with([root, u, mk("net", "1.0.0", [bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Net], [])])
+    r.complete = false
+    let text = bloodaudit.render.scan_text(r.clone())
+    assert text.contains("complete: no") && text.contains("INCOMPLETE: 1 package(s)") && text.contains("UNKNOWN") && text.contains("not in the package cache")
+    assert text.contains("UNLIMITED") && text.contains("granted  what package.blood")
+    // Exit code follows the report: incomplete wins over definite findings.
+    assert report_exit(r) == EXIT_INCONCLUSIVE
+    let ok = report_with([mk("net", "1.0.0", [bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Net], [])])
+    ok.problems = ["net: declares X"]
+    assert report_exit(ok) == EXIT_FINDINGS
+    ok.problems = []
+    assert report_exit(ok) == EXIT_OK
+}
+
+test "render: why, diff and check texts name the verdict" {
+    let w = bloodaudit.why.WhyOut { schema: 1, package: "p", capability: "ffi", found: false, evidence: [], unknown: [] }
+    assert bloodaudit.render.why_text(w).contains("NOT FOUND: nothing in p reaches ffi")
+    let d = bloodaudit.diff.compare(report_with([mk("a", "1.0.0", [], [], [])]), report_with([mk("a", "1.0.0", [bloodaudit.caps.Cap.Net], [], [])]))
+    let t = bloodaudit.render.diff_text(d, "base.json", report_with([mk("a", "1.0.0", [bloodaudit.caps.Cap.Net], [], [])]), report_with([mk("a", "1.0.0", [], [], [])]))
+    assert t.contains("against base.json")
+    assert t.contains("NEW ACCESS")
+    assert t.contains("the grant now includes .Net")
+    assert t.contains("verdict: new_access (1 change(s) add access, 0 other)")
+    let pol = bloodaudit.policy.parse_policy("Audit { }")?
+    let c = bloodaudit.policy.check(pol, report_with([mk("a", "1.0.0", [bloodaudit.caps.Cap.Net], [], [])]))
+    let t = bloodaudit.render.check_text(c, "p.blood", bloodaudit.report.RootOut { name: "app", version: "0.1.0" })
+    assert t.contains("against p.blood")
+    assert t.contains("FAIL")
+    assert t.contains("cap_not_allowed")
+    assert t.contains("verdict: fail (1 violation(s)")
+}
+
+fn pos_of(xs: Vec<str>, x: str) -> u64 {
+    for i in 0..xs.len() {
+        if xs[i] == x { return i }
+    }
+    xs.len()
+}

@@ -3,7 +3,7 @@
 /// `incomplete`, because a difference that was not seen must not be reported as none.
 namespace bloodaudit.diff
 
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 pub struct Change {
     pub package: str,
     /// One of the `*_added`, `*_removed`, `version_changed`, `allow_ffi_enabled`,

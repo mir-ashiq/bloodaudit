@@ -82,7 +82,7 @@ pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
     out
 }
 
-/// Read and extract every source file under `dir`.
+/// Read and extract every source file under `dir` (or its `src` subdirectory).
 pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs } {
     let base = if src == "" || src == "." { dir } else { std.path.join(dir, src) }
     let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
@@ -90,30 +90,44 @@ pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs }
     if files.len() == 0 { f.unknown.push("no .blood files were found under its source directory") }
     for rel in files {
         if f.files >= MAX_FILES { f.unknown.push("more than ${MAX_FILES} source files; the rest were not read"); return f }
-        f.files += 1
         let path = std.path.join(base.clone(), rel.clone())
         let bytes = try { std.sys.Fs.read(path.clone())? } catch {
             std.sys.IoError { kind, .. } => { f.unknown.push("${rel}: cannot be read (${kind})"); continue }
         }
         if bytes.len() > MAX_FILE_BYTES { f.unknown.push("${rel}: larger than ${MAX_FILE_BYTES} bytes and not read"); continue }
-        let text = std.text.from_utf8_lossy(bytes)
-        // Reported relative to the package root, so `src/lib.blood` is what a reader opens.
-        let shown = if src == "." || src == "" { rel.clone() } else { "${src}/${rel.clone()}" }
-        let parsed = match try_extract(text) {
-            .Ok(d) => d,
-            .Err(e) => { f.unknown.push("${shown}:${e.line}: ${e.what}"); continue }
-        }
-        let in_test = is_test_file(rel)
-        if parsed.has_main && !in_test { f.has_main = true }
-        // Service declarations are kept: the resolver needs them to know which
-        // services exist. They carry no `needs` and so add nothing to a package's access.
-        for d in move parsed.defs {
-            f.defs.push(DefSite { def: d, file: shown.clone(), in_test_file: in_test })
-        }
-        for l in move parsed.timer_lines { f.timer_lines.push(Site { file: shown.clone(), line: l }) }
-        for l in move parsed.libc_lines { f.libc_lines.push(Site { file: shown.clone(), line: l }) }
-        for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: shown.clone(), line: l }) }
+        f = add_file(move f, rel.clone(), src.clone(), std.text.from_utf8_lossy(bytes))
     }
+    f
+}
+
+/// The facts of one package from `file name -> source text` pairs, extracted exactly as
+/// [[read_sources]] extracts files. No file system: for tests, and for callers that
+/// already hold the text.
+pub fn read_sources_text(name: str, files: Vec<(str, str)>) -> Facts fails { bloodaudit.lex.LexError } {
+    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
+    for (rel, text) in files { f = add_file(move f, rel.clone(), "", text.clone()) }
+    f
+}
+
+/// Add one source file's declarations to `f`. `shown` is the directory the file is
+/// reported under, relative to the package root, so `src/lib.blood` is what a reader opens.
+fn add_file(move f: Facts, rel: str, shown: str, move text: str) -> Facts {
+    f.files += 1
+    let shown = if shown == "" || shown == "." { rel.clone() } else { "${shown}/${rel.clone()}" }
+    let parsed = match try_extract(text) {
+        .Ok(d) => d,
+        .Err(e) => { f.unknown.push("${shown}:${e.line}: ${e.what}"); return f }
+    }
+    let in_test = is_test_file(rel)
+    if parsed.has_main && !in_test { f.has_main = true }
+    // Service declarations are kept: the resolver needs them to know which
+    // services exist. They carry no `needs` and so add nothing to a package's access.
+    for d in move parsed.defs {
+        f.defs.push(DefSite { def: d, file: shown.clone(), in_test_file: in_test })
+    }
+    for l in move parsed.timer_lines { f.timer_lines.push(Site { file: shown.clone(), line: l }) }
+    for l in move parsed.libc_lines { f.libc_lines.push(Site { file: shown.clone(), line: l }) }
+    for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: shown.clone(), line: l }) }
     f
 }
 
