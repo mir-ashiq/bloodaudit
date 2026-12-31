@@ -93,6 +93,13 @@ From these the report derives:
   the package names needs. A derived service is conferred by any of its bases, so when a
   package names one, every granted base of it counts as in use; `tls` names
   `std.sys.TlsRoots`, which `.Fs` confers, and its `.Fs` grant is not called unused.
+- `declared.indirect`: one entry per definition, capability, service and layer. A
+  definition that reaches a capability through a service, however many services further
+  down, has an entry naming the layer that needs the capability and the package that
+  holds it; nothing is dropped because another definition reaches the same layer. (An
+  earlier version dropped such entries: of `http`'s 335 definitions that reach a
+  capability through a service, 3 were on record, and the route to native code through
+  `tls.Tls` was shown for 57 definitions instead of 306.)
 - `ffi`: native symbols, C sources, archives and `extern` services declared.
 
 Local packages differ from fetched ones. A fetched package with no `caps` gets none; a
