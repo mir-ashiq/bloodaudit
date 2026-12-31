@@ -188,13 +188,21 @@ priv fn is_decl_keyword(t: str) -> bool {
         || t == "static" || t == "sealed"
 }
 
-/// A declaration name that may carry its namespace, `http.HostLookup`: the last
-/// segment is the name; the rest is returned as the namespace to use instead of the
-/// file's, or `""` when the name has no prefix.
-priv fn split_name(move dotted: str) -> (str, str) {
-    let parts = std.text.split(dotted, ".")
-    if parts.len() < 2 { return (dotted, "") }
-    (parts[parts.len() - 1].clone(), std.text.join(parts[0..parts.len() - 1].to_vec(), "."))
+/// A declaration name that may carry its namespace: `service http.HostLookup` and
+/// `layer http.Client.Live` are written with a prefix that names a namespace the file
+/// sits in. The prefix is stripped and the namespace kept, so the definition is
+/// `http.HostLookup` as the compiler names it, not `http.http.HostLookup`. A name such
+/// as `Wire.close` keeps its type prefix, because `Wire` is not a namespace.
+priv fn split_name(move dotted: str, ns: str) -> (str, str) {
+    // The file's namespace and each of its parents, longest first.
+    let parts = std.text.split(ns, ".")
+    let k = parts.len()
+    while k >= 1 {
+        let prefix = "${std.text.join(parts[0..k].to_vec(), ".")}."
+        if dotted.starts_with(prefix) { return (dotted[prefix.len()..].clone(), ns.clone()) }
+        k -= 1
+    }
+    (dotted, ns.clone())
 }
 
 /// Walk a function body and collect call sites, `provide { .. }` blocks, and the
@@ -332,7 +340,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
             c.i += 1
             if !c.ident_at(0) || c.toks[c.i].text != "service" { continue }
             c.i += 1
-            let (name, sns) = split_name(c.dotted()?)
+            let (name, sns) = split_name(c.dotted()?, ns)
             c.skip_to_body()?
             let symbols: Vec<str> = []
             let body_start = c.i
@@ -352,9 +360,9 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
         if t.text == "service" {
             c.i += 1
             // `service http.HostLookup` names the namespace it belongs to.
-            let (name, sns) = split_name(c.dotted()?)
+            let (name, sns) = split_name(c.dotted()?, ns)
             c.skip_to_body()?
-            defs.push(Def { kind: DefKind.Service, name, ns: if sns == "" { ns.clone() } else { sns }, target: "", composite: [], needs: [], attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+            defs.push(Def { kind: DefKind.Service, name, ns: sns, target: "", composite: [], needs: [], attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
             stack.push(Container { kind: "service", body_depth: depth + 1 })
             depth += 1
             c.i += 1
@@ -364,7 +372,8 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
         }
         if t.text == "layer" {
             c.i += 1
-            let name = c.dotted()?
+            // `layer http.Client.Live: Client` names the namespace it belongs to.
+            let (name, dns) = split_name(c.dotted()?, ns)
             let target: str = ""
             let composite: Vec<str> = []
             let needs: Vec<str> = []
@@ -390,7 +399,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
                 else { c.i += 1 }
             }
             let has_body = c.is_punct("{")
-            defs.push(Def { kind: DefKind.Layer, name, ns: ns.clone(), target, composite, needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+            defs.push(Def { kind: DefKind.Layer, name, ns: dns, target, composite, needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls: [], provides: [] })
             attrs = []
             is_pub = false
             if has_body {
@@ -436,7 +445,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
         }
         if t.text == "fn" {
             c.i += 1
-            let name = c.dotted()?
+            let (name, dns) = split_name(c.dotted()?, ns)
             c.generics()
             if c.is_punct("(") { c.group()? }
             let needs: Vec<str> = []
@@ -452,7 +461,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
             let kind = if stack.len() != 0 && stack[stack.len() - 1].kind == "impl" { DefKind.ImplOp } else { DefKind.Fn }
             // A service operation is declared without a body: `fn get() -> u64`.
             if !c.is_punct("{") {
-                defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+                defs.push(Def { kind, name, ns: dns, target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls: [], provides: [] })
                 attrs = []
                 is_pub = false
                 continue
@@ -462,7 +471,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
             for l in move l_lines { libc.push(l) }
             for l in move u_lines { unsafe_uses.push(l) }
             if kind is DefKind.Fn && (name == "main" || name.ends_with(".main")) { has_main = true }
-            defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls, provides })
+            defs.push(Def { kind, name, ns: dns, target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls, provides })
             attrs = []
             is_pub = false
             continue

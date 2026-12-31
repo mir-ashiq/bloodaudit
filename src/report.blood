@@ -35,6 +35,11 @@ pub struct LayerOut { pub layer: str, pub package: str, pub caps: Vec<bloodaudit
 @std.Json(deny_unknown_fields)
 pub struct DemandOut { pub service: str, pub layers: Vec<LayerOut> }
 
+/// One definition with a `needs` row: what it requires, where it is written.
+@derive(std.Json, std.Eq)
+@std.Json(deny_unknown_fields)
+pub struct RowOut { pub def: str, pub file: str, pub line: u64, pub needs: Vec<str> }
+
 @derive(std.Json)
 @std.Json(deny_unknown_fields)
 pub struct DeclaredOut {
@@ -49,6 +54,9 @@ pub struct DeclaredOut {
     pub demands: Vec<DemandOut>,
     /// Standard services needed that add no capability of their own (`std.sys.Poll`, ...).
     pub derived: Vec<str>,
+    /// Every definition with a `needs` row, sorted by name, so a reader can check the
+    /// declared capabilities against the source.
+    pub rows: Vec<RowOut>,
     /// Capabilities named only in test files, which run under `blood test` locally.
     pub in_tests: Vec<bloodaudit.caps.Cap>,
     pub unknown: Vec<str>,
@@ -174,6 +182,12 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     let unknown = unique
     let status = if unknown.len() == 0 { "ok" } else { "unknown" }
     let derived = bloodaudit.scan.sort_strings(r.derived)
+    let rows: Vec<RowOut> = []
+    for s in f.defs {
+        if s.in_test_file || s.def.needs.len() == 0 { continue }
+        rows.push(RowOut { def: bloodaudit.scan.qualified(s.def.ns, s.def.name), file: s.file.clone(), line: s.def.line, needs: s.def.needs.clone() })
+    }
+    let rows = sort_rows(move rows)
     let caps = r.direct.clone()
     let indirect = indirect_out(r.indirect)
     let indirect_caps = r.indirect_caps()
@@ -203,7 +217,7 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
         source: SourceOut { kind: n.source.kind.clone(), url: n.source.url.clone(), rev: n.source.rev.clone(), git_ref: n.source.git_ref.clone(), hash: n.source.hash.clone(), path: n.source.path.clone() },
         via: n.via.clone(),
         granted: GrantedOut { unlimited: n.granted.unlimited, caps: n.granted.caps.clone(), allow_ffi: n.granted.allow_ffi, allow_callbacks: n.granted.allow_callbacks.clone(), test_caps: n.granted.test_caps.clone(), unlocked: n.granted.unlocked, grant_via: n.granted.grant_via.clone() },
-        declared: DeclaredOut { status, caps, indirect, indirect_caps, demands: demand_out(move r.demands), derived, in_tests: test_caps_of(f), unknown },
+        declared: DeclaredOut { status, caps, indirect, indirect_caps, demands: demand_out(move r.demands), derived, rows, in_tests: test_caps_of(f), unknown },
         ffi,
         implicit,
         has_main: f.has_main,
@@ -266,6 +280,23 @@ priv fn ffi_out(m: Option<bloodaudit.manifest.PackageManifest>, move r: bloodaud
     for e in move r.extern_services { if !o.extern_services.contains(e.clone()) { o.extern_services.push(e) } }
     if o.symbols.len() == 0 && o.c_sources.len() == 0 && o.libs.len() == 0 && o.archive_urls.len() == 0 && o.extern_services.len() == 0 && !o.uses_libc && !o.uses_unsafe { .None }
     else { .Some(o) }
+}
+
+fn sort_rows(move rows: Vec<RowOut>) -> Vec<RowOut> {
+    let keys = ["${r.def}\u{1}${r.file}\u{1}${r.line}" for r in rows.clone()]
+    let out: Vec<RowOut> = []
+    let used: Vec<bool> = [false for _ in keys]
+    for _ in keys {
+        let best: u64 = keys.len()
+        for i in 0..keys.len() {
+            if used[i] { continue }
+            if best == keys.len() || std.Ord.cmp(keys[i], keys[best]) is Ordering.Less { best = i }
+        }
+        if best == keys.len() { return out }
+        used[best] = true
+        out.push(rows[best].clone())
+    }
+    out
 }
 
 /// Every package that is a dependency, in report order.
