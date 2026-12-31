@@ -1,0 +1,12 @@
+Package {
+    name: "kitchen"
+    version: "0.1.0"
+    src: "src"
+    entry: "kitchen.main"
+    deps: [
+        Dep { name: "allcaps", source: .Blood, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler], allow_ffi: true }
+        Dep { name: "native", source: .Blood, caps: [.Net], allow_ffi: true }
+        Dep { name: "tick", source: .Blood, caps: [] }
+        Dep { name: "sneaky", source: .Blood, caps: [.Net] }
+    ]
+}

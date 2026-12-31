@@ -370,7 +370,9 @@ pub fn add_dep(ctx: Ctx, mut nodes: Vec<Node>, mut queue: Vec<str>, parent: Node
         granted: Granted { unlimited: false, caps: [], allow_ffi: false, allow_callbacks: [], test_caps: [], grant_via: [], unlocked: false },
         manifest: .None, src_dir: .None, local: false, problems: []
     }
-    let node = describe(ctx, move node, spec)?
+    // A `.Path` dependency is relative to the package that declares it.
+    let parent_dir = parent.src_dir.clone() ?? ctx.root_dir.clone()
+    let node = describe(ctx, move node, spec, parent_dir)?
     nodes.push(node)
     queue.push(spec.name.clone())
 }
@@ -383,7 +385,7 @@ priv fn merge_dep(mut nodes: Vec<Node>, mut queue: Vec<str>, spec: bloodaudit.ma
 }
 
 /// Fill in where a new package comes from and what it was granted.
-pub fn describe(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepSpec) -> Node needs { std.sys.Fs } fails { ProjectError } {
+pub fn describe(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepSpec, parent_dir: str) -> Node needs { std.sys.Fs } fails { ProjectError } {
     match spec.source.clone() {
         bloodaudit.manifest.DepSource.Workspace => {
             node.local = true
@@ -397,10 +399,10 @@ pub fn describe(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepSpec) ->
             node.local = true
             node.source.kind = "path"
             node.source.path = path.clone()
-            if !bloodaudit.manifest.path_confined(path) {
-                node.problems.push("its path leaves the project")
+            if !bloodaudit.manifest.path_relative(path) {
+                node.problems.push("its path is not a relative path, so its sources were not read")
             } else {
-                node = local_package(move node, std.path.join(ctx.root_dir.clone(), path), spec)?
+                node = local_package(move node, std.path.join(parent_dir.clone(), path.clone()), spec)?
             }
         }
         bloodaudit.manifest.DepSource.Blood => {

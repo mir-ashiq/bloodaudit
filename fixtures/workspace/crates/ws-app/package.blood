@@ -1,0 +1,8 @@
+Package {
+    name: "ws-app"
+    version: "0.1.0"
+    src: "src"
+    entry: "ws-app.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "ws-lib", source: .Path { path: "../ws-lib" } }]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "tick"
+    version: "1.0.0"
+    src: "."
+    caps: []
+}

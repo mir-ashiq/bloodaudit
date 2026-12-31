@@ -1,0 +1,8 @@
+namespace tick
+
+/// Reads the clock through std.perf.now_ns, which the compiler accepts with no capability.
+pub fn since(start: u64) -> u64 {
+    std.perf.now_ns() - start
+}
+
+pub fn other() -> u64 { std.perf.heap_allocs() }

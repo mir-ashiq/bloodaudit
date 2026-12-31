@@ -1,0 +1,6 @@
+Package {
+    name: "loop"
+    version: "1.0.0"
+    src: "."
+    caps: []
+}

@@ -1,0 +1,5 @@
+namespace quiet
+
+fn slow() needs { std.sys.Net } { () }
+
+test "quiet: add" { assert add(1, 2) == 3 }

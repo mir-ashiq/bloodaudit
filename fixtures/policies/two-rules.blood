@@ -1,0 +1,3 @@
+Audit {
+    deps: [Dep { name: "netprobe", caps: [] }, Dep { name: "netprobe", caps: [.Net] }]
+}

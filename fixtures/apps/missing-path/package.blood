@@ -1,0 +1,9 @@
+Package {
+    name: "missing-path"
+    version: "0.1.0"
+    src: "src"
+    entry: "missing-path.main"
+    deps: [
+        Dep { name: "ghost", source: .Path { path: "ghost" }, caps: [] }
+    ]
+}

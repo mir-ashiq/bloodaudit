@@ -1,0 +1,5 @@
+Workspace {
+    members: ["crates/*"]
+    toolchain: "0.0.28"
+    grants: [Grant { via: ["ws-lib", "netprobe"], source: .Blood, caps: [.Net] }]
+}

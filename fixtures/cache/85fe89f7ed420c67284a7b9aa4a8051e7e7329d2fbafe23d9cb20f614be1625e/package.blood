@@ -1,0 +1,6 @@
+Package {
+    name: "composite"
+    version: "1.0.0"
+    src: "."
+    caps: [.Clock, .Env]
+}

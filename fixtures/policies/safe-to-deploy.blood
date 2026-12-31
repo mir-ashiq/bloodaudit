@@ -1,0 +1,10 @@
+/// Nothing but a clock, and no native code, no timers, no unlocked packages.
+Audit {
+    max_caps: [.Clock]
+    allow_ffi: false
+    allow_timer: false
+    allow_unlimited: false
+    fail_on_unknown: true
+    include_tests: false
+    deps: [Dep { name: "netprobe", caps: [.Net] }]
+}

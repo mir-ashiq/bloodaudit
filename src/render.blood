@@ -170,7 +170,7 @@ pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
         out.push("  indirect   .${bloodaudit.caps.Cap.word(i.cap)} through ${i.service}, whose layer ${i.layer} (${i.package}) needs it")
     }
     for d in p.declared.demands.clone() {
-        let layers = ["${l.layer} (${l.package})${if l.caps.len() != 0 { " needs " } else { "" }}${caps_text(l.caps.clone())}" for l in d.layers.clone()]
+        let layers = ["${l.layer} (${l.package}) needs ${if l.caps.len() == 0 { "nothing" } else { caps_text(l.caps.clone()) }}" for l in d.layers.clone()]
         if d.layers.len() == 0 { out.push("  demands    ${d.service}: provided by its caller; no layer in the project implements it") }
         else { out.push("  demands    ${d.service}: provided by its caller; layers ${std.text.join(layers, "; ")}") }
     }
@@ -243,7 +243,7 @@ fn change_text(c: bloodaudit.diff.Change, cur: bloodaudit.report.Report) -> str 
         "declared_caps_added" => "its code now requires ${caps}",
         "declared_caps_removed" => "its code no longer requires ${caps}",
         "indirect_caps_added" => "its code now reaches ${caps} through a service it asks its caller for",
-        "implicit_added" => "its code now uses ${c.to}: host access that needs no capability",
+        "implicit_added" => "its code now reads the clock with std.perf.now_ns (${c.to}), which needs no capability",
         "ffi_started" => "its code now uses native code",
         "unlimited_started" => "it is now a local package without caps, so it has every capability",
         _ => c.kind.clone()

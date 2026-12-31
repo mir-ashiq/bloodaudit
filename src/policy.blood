@@ -87,15 +87,21 @@ priv fn caps_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) ->
 }
 
 /// One violation of the policy.
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 pub struct bloodaudit.policy.Violation { pub package: str, pub rule: str, pub caps: Vec<bloodaudit.caps.Cap>, pub message: str }
 
 /// One package that could not be fully analyzed.
-@derive(std.Json)
+@derive(std.Json, std.Eq)
 pub struct Incomplete { pub package: str, pub reasons: Vec<str> }
 
 @derive(std.Json)
 pub struct bloodaudit.policy.CheckResult { pub schema: u64, pub verdict: str, pub violations: Vec<bloodaudit.policy.Violation>, pub incomplete: Vec<Incomplete> }
+
+/// `["Fs", "Net"]` as `.Fs .Net`, or `(none)`.
+fn dotted(caps: Vec<bloodaudit.caps.Cap>) -> str {
+    let parts = [".${w}" for w in bloodaudit.caps.words(caps)]
+    if parts.len() == 0 { "(none)" } else { std.text.join(parts, " ") }
+}
 
 /// Judge every dependency in `report` against `policy`. The audited package and
 /// workspace members are the user's own code and are not judged.
@@ -109,15 +115,17 @@ pub fn check(policy: bloodaudit.policy.Policy, report: bloodaudit.report.Report)
         if p.declared.status != "ok" { incomplete.push(Incomplete { package: p.name.clone(), reasons: p.declared.unknown.clone() }) }
         if p.granted.unlocked { incomplete.push(Incomplete { package: p.name.clone(), reasons: ["is not pinned by package.lock"] }) }
         let reaches = p.reaches()
-        let over = bloodaudit.caps.minus(bloodaudit.caps.union(p.granted.caps.clone(), reaches.clone()), a.caps.clone())
+        // Native code is allowed through `allow_ffi`, not through the capability list.
+        let allowed = if a.allow_ffi { bloodaudit.caps.union(a.caps.clone(), [bloodaudit.caps.Cap.Ffi]) } else { a.caps.clone() }
+        let over = bloodaudit.caps.minus(bloodaudit.caps.union(p.granted.caps.clone(), reaches.clone()), allowed.clone())
         if over.len() != 0 {
-            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "cap_not_allowed", caps: over.clone(), message: "${p.name} may use ${bloodaudit.caps.words(a.caps.clone())} but is granted or uses ${bloodaudit.caps.words(over.clone())}" })
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "cap_not_allowed", caps: over.clone(), message: "${p.name} may use ${dotted(a.caps.clone())} but is granted or uses ${dotted(over.clone())}" })
         }
         if p.granted.unlimited && !a.unlimited {
-            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "unlimited_not_allowed", caps: [], message: "${p.name} is a local package without caps, so it has every capability" })
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "unlimited_not_allowed", caps: [], message: "${p.name} is a local package without caps, so it has every capability; allow it with unlimited: true" })
         }
         if (p.ffi is .Some(_) || p.granted.allow_ffi) && !a.allow_ffi {
-            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "ffi_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} can run native code" })
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "ffi_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} can run native code (ffi), which the policy does not allow" })
         }
         if p.granted.allow_callbacks.len() != 0 && !a.allow_ffi {
             violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "callbacks_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} may register native callbacks: ${std.text.join(p.granted.allow_callbacks.clone(), ", ")}" })

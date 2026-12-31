@@ -149,11 +149,20 @@ pub fn name_ok(name: str) -> bool {
 
 /// A path that stays inside its base: relative, no empty, `.` or `..` segment, no
 /// backslash and no drive prefix.
-pub fn path_confined(p: str) -> bool {
+/// Whether a repository subfolder (`path` of a `.Git` source or of a lock entry) stays
+/// inside that repository: relative, no empty, `.` or `..` segment, no control bytes.
+pub fn path_confined(p: str) -> bool { path_clean(p) && !p.contains("..") }
+
+/// Whether a `.Path` dependency is a relative path: no absolute path, no backslashes,
+/// no empty or `.` segment, no control bytes. `..` is allowed, because the guide
+/// documents `.Path { path: "../shared" }` for a workspace folder.
+pub fn path_relative(p: str) -> bool { path_clean(p) }
+
+fn path_clean(p: str) -> bool {
     if p == "" || p.starts_with("/") || p.contains("\\") { return false }
     if p.len() >= 2 && p.byte(1) == ':' { return false }
     for seg in p.split("/") {
-        if seg == "" || seg == "." || seg == ".." { return false }
+        if seg == "" || seg == "." { return false }
         for i in 0..seg.len() {
             if seg.byte(i) < 0x20 { return false }
         }
@@ -193,11 +202,11 @@ priv fn dep_source(file: str, fields: Vec<bloodaudit.data.DataField>, name: str)
                 let rev = text_or_of(file, sf, "rev", "")?
                 let path = text_or_of(file, sf, "path", "")?
                 if url == "" && rev == "" { fail err(file, "dependency '${name}' has a Git source without a url or revision") }
-                if path != "" && !path_confined(path) { fail err(file, "dependency '${name}' has a path that leaves its repository") }
+                if path != "" && !path_confined(path) { fail err(file, "dependency '${name}' has a Git path that leaves its repository") }
                 DepSource.Git { url, tag: text_or_of(file, sf, "tag", "")?, branch: text_or_of(file, sf, "branch", "")?, rev, path, version: text_or_of(file, sf, "version", "")?, hash: text_or_of(file, sf, "hash", "")? }
             } else if tag == "Path" {
                 let path = text_of(file, sf, "path")?
-                if !path_confined(path) { fail err(file, "dependency '${name}' has a path that leaves the project") }
+                if path == "" { fail err(file, "dependency '${name}' has an empty path") }
                 DepSource.Path { path }
             } else { fail err(file, "dependency '${name}' has an unknown source '${tag}'") }
         }

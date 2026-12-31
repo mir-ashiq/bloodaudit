@@ -1,0 +1,16 @@
+namespace allcaps
+
+pub fn fs() needs { std.sys.Fs } { () }
+pub fn net() needs { std.sys.Net } { () }
+pub fn dns() needs { std.sys.Dns } { () }
+pub fn unix() needs { std.sys.Unix } { () }
+pub fn process() needs { std.sys.Process } { () }
+pub fn env() needs { std.sys.Env } { () }
+pub fn stdio() needs { std.sys.Stdio } { () }
+pub fn tty() needs { std.sys.Tty } { () }
+pub fn clock() needs { std.sys.Clock } { () }
+pub fn random() needs { std.sys.Random } { () }
+pub fn db() needs { std.sys.Db } { () }
+pub fn tasks() needs { std.tasks.Tasks } { () }
+pub fn threads() needs { std.sys.Threads } { () }
+pub fn libc() needs { std.os.Libc } { () }

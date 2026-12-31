@@ -1,0 +1,7 @@
+Package {
+    name: "ws-lib"
+    version: "0.2.0"
+    src: "src"
+    entry: "ws-lib.main"
+    deps: [Dep { name: "netprobe", source: .Blood, caps: [.Net] }]
+}

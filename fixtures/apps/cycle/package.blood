@@ -1,0 +1,9 @@
+Package {
+    name: "cycle"
+    version: "0.1.0"
+    src: "src"
+    entry: "cycle.main"
+    deps: [
+        Dep { name: "loop", source: .Blood, caps: [] }
+    ]
+}

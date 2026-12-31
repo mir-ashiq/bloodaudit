@@ -1,0 +1,6 @@
+Package {
+    name: "allcaps"
+    version: "1.0.0"
+    src: "src"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+}

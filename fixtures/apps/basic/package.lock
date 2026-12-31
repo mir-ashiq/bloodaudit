@@ -1,0 +1,54 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "netprobe"
+      url: "https://example.invalid/netprobe.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:ec35bdf067c9418e63dfba94e4f59c55206664e8924ffb0f7aa3d064f8c24915"
+      path: "pkg/netprobe"
+      caps: [.Net]
+    }
+    LockedDep {
+      name: "quiet"
+      url: "https://example.invalid/quiet.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:6e4177665062a49bb0649c445857937a03ab57e75cd7d30f6a860d847def960f"
+      path: "pkg/quiet"
+      caps: []
+    }
+    LockedDep {
+      name: "relay"
+      url: "https://example.invalid/relay.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:497b7454050e2dcbd6edee39099cf63bcdc504b7d610b01722e75ced703b579b"
+      path: "pkg/relay"
+      caps: []
+    }
+    LockedDep {
+      name: "composite"
+      url: "https://example.invalid/composite.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:85fe89f7ed420c67284a7b9aa4a8051e7e7329d2fbafe23d9cb20f614be1625e"
+      path: "pkg/composite"
+      caps: [.Clock, .Env]
+    }
+    LockedDep {
+      name: "hosts"
+      url: "https://example.invalid/hosts.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:264085f68110924e14709ce7f8ecce74e7b9ba734e8ceb3cb332eb9bdcfe0c17"
+      path: "pkg/hosts"
+      caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
+    }
+  ]
+}

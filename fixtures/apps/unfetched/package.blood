@@ -1,0 +1,9 @@
+Package {
+    name: "unfetched"
+    version: "0.1.0"
+    src: "src"
+    entry: "unfetched.main"
+    deps: [
+        Dep { name: "netprobe", source: .Blood, caps: [.Net] }
+    ]
+}

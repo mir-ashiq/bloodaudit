@@ -108,8 +108,13 @@ test "manifest: refuses invalid names, capability words and escaping paths" {
     // The escape is refused before the name is even read: both outcomes refuse the file.
     refused("package.blood", "Package { name: \"bad\\u{00e9}\" }", "unsupported escape")
     refused("package.blood", "Package { name: \"x\", caps: [.Network] }", "unknown capability")
-    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Path { path: \"../outside\" } }] }", "leaves the project")
-    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Path { path: \"/etc\" } }] }", "leaves the project")
+    // A `.Path` may be any relative path, `..` included (the guide documents `../shared`);
+    // the graph, not the reader, decides whether to follow it.
+    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Path { path: \"\" } }] }", "empty path")
+    let rel = parse_package("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Path { path: \"../shared\" } }] }")?
+    assert rel.deps.len() == 1
+    assert path_relative("../shared") && path_relative("a/../b") && !path_relative("/etc") && !path_relative("") && !path_relative("a//b") && !path_relative("C:x") && !path_relative("a\\b")
+    assert path_confined("src") && path_confined("pkg/http") && !path_confined("../up") && !path_confined("/abs")
     refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Git { url: \"u\", path: \"../up\" } }] }", "leaves its repository")
     refused_lock("Lock { deps: [LockedDep { name: \"a\", hash: \"blake3:x\", rev: \"r\", path: \"..\\\\x\" }] }", "leaves its repository")
     refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Registry }] }", "unknown source")
@@ -123,5 +128,5 @@ test "manifest: refuses a lock from another schema and a grant with too few hops
 
 test "manifest: names and paths" {
     assert name_ok("a") && name_ok("a.b_c-1") && name_ok("_x") && !name_ok("") && !name_ok("a.") && !name_ok(".a") && !name_ok("a b") && !name_ok("a/b")
-    assert path_confined("src") && path_confined("pkg/http") && !path_confined("") && !path_confined("/abs") && !path_confined("a/../b") && !path_confined("a//b") && !path_confined("C:x") && !path_confined("a\\b")
+    assert !path_confined("") && !path_confined("/abs") && !path_confined("a//b") && !path_confined("C:x") && !path_confined("a\\b")
 }

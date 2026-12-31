@@ -1,0 +1,23 @@
+namespace netprobe
+
+/// Doc comments are not needs rows, even when they say needs { std.sys.Fs }.
+pub fn fetch(url: str) -> u64 needs { std.sys.Net } {
+    let note = "needs { std.sys.Process } is only text here"
+    // needs { std.sys.Env } in a line comment
+    let raw = r#"needs { std.sys.Random }"#
+    let block = """
+        needs { std.sys.Db }
+        """
+    let interpolated = "value $${fetch_inner(url)} and ${"needs { std.sys.Tty }"} done"
+    fetch_inner(url)
+}
+
+/// Strings of every form; none of them declares anything.
+pub fn hidden() -> str {
+    let a = "needs { std.sys.Fs }"
+    let b = c"needs { std.sys.Process }"
+    let ch = '{'
+    "needs { std.sys.Clock }"
+}
+
+fn fetch_inner(url: str) -> u64 { url.len() }

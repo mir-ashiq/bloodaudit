@@ -37,8 +37,13 @@ pub fn is_test_file(name: str) -> bool {
 
 priv fn is_blood(name: str) -> bool { name.ends_with(".blood") }
 
-/// Every `.blood` file under `dir`, as paths relative to `dir`, sorted. Hidden
-/// directories and symbolic links are not followed.
+/// Whether `name` is a source file: `.blood` but not one of the two data files, which
+/// hold capabilities as words and must never be read as declarations.
+pub fn is_source_file(name: str) -> bool { is_blood(name) && name != "package.blood" && name != "workspace.blood" }
+
+/// Every `.blood` source file under `dir`, as paths relative to `dir`, sorted. Hidden
+/// directories and symbolic links are not followed; `package.blood` and
+/// `workspace.blood` are data files, not source.
 pub fn list_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
     let walk: Vec<str> = [""]
@@ -54,7 +59,7 @@ pub fn list_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
             if e.kind is std.sys.FileKind.Dir {
                 let depth = std.text.split(child.clone(), "/").len()
                 if depth < MAX_DEPTH { walk.push(child) }
-            } else if e.kind is std.sys.FileKind.File && is_blood(e.name.clone()) { out.push(child) }
+            } else if e.kind is std.sys.FileKind.File && is_source_file(e.name.clone()) { out.push(child) }
         }
     }
     sort_strings(out)
@@ -92,20 +97,22 @@ pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs }
         }
         if bytes.len() > MAX_FILE_BYTES { f.unknown.push("${rel}: larger than ${MAX_FILE_BYTES} bytes and not read"); continue }
         let text = std.text.from_utf8_lossy(bytes)
+        // Reported relative to the package root, so `src/lib.blood` is what a reader opens.
+        let shown = if src == "." || src == "" { rel.clone() } else { "${src}/${rel.clone()}" }
         let parsed = match try_extract(text) {
             .Ok(d) => d,
-            .Err(e) => { f.unknown.push("${rel}:${e.line}: ${e.what}"); continue }
+            .Err(e) => { f.unknown.push("${shown}:${e.line}: ${e.what}"); continue }
         }
         let in_test = is_test_file(rel)
         if parsed.has_main && !in_test { f.has_main = true }
         // Service declarations are kept: the resolver needs them to know which
         // services exist. They carry no `needs` and so add nothing to a package's access.
         for d in move parsed.defs {
-            f.defs.push(DefSite { def: d, file: rel.clone(), in_test_file: in_test })
+            f.defs.push(DefSite { def: d, file: shown.clone(), in_test_file: in_test })
         }
-        for l in move parsed.timer_lines { f.timer_lines.push(Site { file: rel.clone(), line: l }) }
-        for l in move parsed.libc_lines { f.libc_lines.push(Site { file: rel.clone(), line: l }) }
-        for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: rel.clone(), line: l }) }
+        for l in move parsed.timer_lines { f.timer_lines.push(Site { file: shown.clone(), line: l }) }
+        for l in move parsed.libc_lines { f.libc_lines.push(Site { file: shown.clone(), line: l }) }
+        for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: shown.clone(), line: l }) }
     }
     f
 }

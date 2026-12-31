@@ -250,7 +250,7 @@ pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         Command.Check { policy, path, json, cache } => {
             let dir = project_dir(path.clone())
             let text = read_file(policy.clone())?
-            let pol = try { bloodaudit.policy.parse_policy(text)? } catch { e => fail err("'${policy}':${e.line}: ${e.what}") }
+            let pol = try { bloodaudit.policy.parse_policy(text)? } catch { e => fail err(if e.line == 0 { "'${policy}': ${e.what}" } else { "'${policy}':${e.line}: ${e.what}" }) }
             let p = load_project(dir.clone(), cache.clone())?
             let facts = bloodaudit.report.collect(p.clone())
             let r = bloodaudit.report.build(p, facts)

@@ -189,3 +189,19 @@ test "scan: resolved caps are canonical for arbitrary needs lists" (seed: u64, m
     for c in r.direct { assert all.contains(c) }
     for i in r.indirect { assert all.contains(i.cap) }
 }
+
+test "scan: package.blood and workspace.blood are data files, never source" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-scan-data")?
+        defer std.test.TempDir.close_quiet(move t)
+        let pkg = t.join("pkg")?
+        std.sys.Fs.make_dir_all(std.path.join(pkg.clone(), "sub"))?
+        std.sys.write_text(std.path.join(pkg.clone(), "package.blood"), "Package { name: \"native\", caps: [.Net], ffi: Ffi { symbols: [\"na_*\"], archives: [Archive { target: \"x\", url: \"u\", sha256: \"0\" }] } }\n")?
+        std.sys.write_text(std.path.join(pkg.clone(), "workspace.blood"), "Workspace { members: [\"a/*\"] }\n")?
+        std.sys.write_text(std.path.join(pkg.clone(), "lib.blood"), "namespace native\n\npub fn plain() -> u64 { 1 }\n")?
+        std.sys.write_text(std.path.join(pkg.clone(), "sub/package.blood"), "Package { name: \"nested\", caps: [.Db] }\n")?
+        assert is_source_file("lib.blood") && !is_source_file("package.blood") && !is_source_file("workspace.blood") && !is_source_file("README.md")
+        let f = read_sources("native", pkg.clone(), ".")
+        assert f.files == 1 && f.unknown == [] && f.defs.len() == 1 && f.defs[0].def.needs == []
+    }
+}

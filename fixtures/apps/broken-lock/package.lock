@@ -1,0 +1,1 @@
+Lock { deps: [LockedDep { name: "quiet", version: "1.0.0", hash: "blake3:6e4177665062a49bb0649c445857937a03ab57e75cd7d30f6a860d847def960f", caps: [.Network] }] }

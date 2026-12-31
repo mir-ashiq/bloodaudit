@@ -1,0 +1,46 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "allcaps"
+      url: "https://example.invalid/allcaps.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:30a89170489fc2cfe9cce3a0bfb62eeaf3711dbdf2e50f8181808e938dcc6b66"
+      path: "pkg/allcaps"
+      caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "native"
+      url: "https://example.invalid/native.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:6d8a3495dc96ba648d27ec6c84b1439f6fd3189442125155fe7b7d175d9ca875"
+      path: "pkg/native"
+      caps: [.Net]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "tick"
+      url: "https://example.invalid/tick.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:f58d91cd56a34c34c34cef55e61f855592ba9bb81a464c97687f77ae4dc873a6"
+      path: "pkg/tick"
+      caps: []
+    }
+    LockedDep {
+      name: "sneaky"
+      url: "https://example.invalid/sneaky.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:8d70ad40e9d7d876f089bbd8c9de1bdbf89a7170aeac615f9e4d8c4c43a49398"
+      path: "pkg/sneaky"
+      caps: [.Net]
+    }
+  ]
+}

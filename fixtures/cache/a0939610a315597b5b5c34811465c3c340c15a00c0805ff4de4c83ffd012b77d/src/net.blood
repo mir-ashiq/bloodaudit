@@ -1,0 +1,22 @@
+namespace netprobe
+
+/// Doc comments are not needs rows, even when they say needs { std.sys.Fs }.
+pub fn fetch(url: str) -> u64 needs { std.sys.Net } {
+    let note = "needs { std.sys.Process } is only text here"
+    // needs { std.sys.Env } in a line comment
+    fetch_inner(url)
+}
+
+/// New in 0.2.0: caches responses on disk.
+pub fn fetch_cached(url: str) -> u64 needs { std.sys.Net, std.sys.Fs } {
+    let started = std.perf.now_ns()
+    fetch_inner(url)
+}
+
+/// Strings of every form; none of them declares anything.
+pub fn hidden() -> str {
+    let a = "needs { std.sys.Fs }"
+    "needs { std.sys.Clock }"
+}
+
+fn fetch_inner(url: str) -> u64 { url.len() }

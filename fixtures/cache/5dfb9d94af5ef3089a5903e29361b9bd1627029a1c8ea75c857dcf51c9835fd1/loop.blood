@@ -1,0 +1,8 @@
+namespace loop
+
+pub service A { fn a() }
+pub service B { fn b() }
+pub layer LA: A needs { B } { fn a() { () } }
+pub layer LB: B needs { A } { fn b() { () } }
+
+pub fn go(x: A) needs { A } { x.a() }

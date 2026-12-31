@@ -1,0 +1,9 @@
+Package {
+    name: "local"
+    version: "0.1.0"
+    src: "src"
+    entry: "local.main"
+    deps: [
+        Dep { name: "near", source: .Path { path: "near" }, caps: [] }
+    ]
+}

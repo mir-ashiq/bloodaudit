@@ -124,12 +124,17 @@ test "graph: a path dependency inside the project is local; one outside is refus
         let p = load(root.clone(), t.join("none")?)?
         let near = node(p, "near")
         assert near.local && near.version == "2.0.0" && near.source.kind == "path" && near.source.path == "near"
-        // The manifest reader refuses a path that leaves the project before any graph exists.
+        // A relative path is followed where it leads: `../far` is `t/far`, which has no
+        // package.blood, so the package is unknown. An absolute path is never followed.
         put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"../far\" } }] }")?
         let none = t.join("none")?
-        let e = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
-        let .Some(err) = e else { assert false; return }
-        assert err.what.contains("leaves the project")
+        let p2 = load(root.clone(), none.clone())?
+        let far = node(p2, "far")
+        assert far.local && far.problems.len() == 1 && far.problems[0].contains("no package.blood")
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"/etc\" } }] }")?
+        let p3 = load(root.clone(), none.clone())?
+        let etc = node(p3, "far")
+        assert etc.problems.len() == 1 && etc.problems[0].contains("not a relative path") && etc.src_dir is .None
     }
 }
 

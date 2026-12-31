@@ -1,0 +1,7 @@
+Audit {
+    max_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Db, .Scheduler]
+    allow_ffi: true
+    allow_timer: true
+    allow_unlimited: true
+    fail_on_unknown: false
+}

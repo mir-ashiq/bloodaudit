@@ -1,0 +1,13 @@
+Package {
+    name: "basic"
+    version: "0.1.0"
+    src: "src"
+    entry: "basic.main"
+    deps: [
+        Dep { name: "netprobe", source: .Blood, caps: [.Net] }
+        Dep { name: "quiet", source: .Blood, caps: [] }
+        Dep { name: "relay", source: .Blood, caps: [] }
+        Dep { name: "composite", source: .Blood, caps: [.Clock, .Env] }
+        Dep { name: "hosts", source: .Blood, caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random] }
+    ]
+}

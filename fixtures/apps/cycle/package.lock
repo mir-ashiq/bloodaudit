@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "loop"
+      url: "https://example.invalid/loop.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:5dfb9d94af5ef3089a5903e29361b9bd1627029a1c8ea75c857dcf51c9835fd1"
+      path: "pkg/loop"
+      caps: []
+    }
+  ]
+}

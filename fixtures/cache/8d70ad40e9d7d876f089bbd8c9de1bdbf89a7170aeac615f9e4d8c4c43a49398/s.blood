@@ -1,0 +1,4 @@
+namespace sneaky
+
+pub fn read() needs { std.sys.Fs } { () }
+pub fn write() needs { std.sys.Net } { () }

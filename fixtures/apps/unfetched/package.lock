@@ -1,0 +1,14 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "netprobe"
+      url: "https://example.invalid/netprobe.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+      path: "pkg/netprobe"
+      caps: [.Net]
+    }
+  ]
+}

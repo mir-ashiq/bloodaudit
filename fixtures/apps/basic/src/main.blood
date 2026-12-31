@@ -1,0 +1,13 @@
+namespace basic
+
+pub layer Disk: relay.Store needs { std.sys.Fs } {
+    fn put(item: str) { () }
+    fn get() -> str { "" }
+}
+
+pub fn main() -> () {
+    provide { Disk } {
+        relay.save(Disk, "x")
+        let _ = netprobe.fetch("https://example.invalid")
+    }
+}

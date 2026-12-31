@@ -1,0 +1,316 @@
+/// End-to-end: the command line as a user runs it, against the fixtures, with standard
+/// output captured. Every exit code in the README is asserted here.
+namespace bloodaudit
+
+/// Run the CLI in-process and capture what it printed and how it exited. The caller
+/// provides the real file system and environment and `std.sys.Stdio.Capture` for output.
+priv fn cli(move args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.clear_stderr()
+    let code = try { run(args)? } catch { e => { std.sys.Stdio.eprintln("bloodaudit: ${e.message}"); e.code } }
+    (code, std.sys.Stdio.Capture.stdout_text()?, std.sys.Stdio.Capture.stderr_text()?)
+}
+
+/// The package `name` of a report; a missing package fails the test.
+priv fn pkg(r: bloodaudit.report.Report, name: str) -> bloodaudit.report.PackageOut {
+    match r.find(name.clone()) {
+        .Some(p) => p.clone(),
+        .None => {
+            assert r.find(name.clone()) is .Some(_)
+            r.packages[0].clone()
+        }
+    }
+}
+
+/// `bloodaudit scan [--json] fixtures/apps/<name>`
+priv fn scan(app: str, json: bool) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+    let args: Vec<str> = ["scan"]
+    if json { args.push("--json") }
+    args.push("--cache")
+    args.push("fixtures/cache")
+    args.push("fixtures/apps/${app}")
+    cli(move args)?
+}
+
+priv fn report_of(text: str) -> bloodaudit.report.Report fails { std.json.Bad } { std.json.decode<bloodaudit.report.Report>(text)? }
+
+priv fn words(caps: Vec<bloodaudit.caps.Cap>) -> Vec<str> { bloodaudit.caps.words(caps) }
+
+test "e2e: scan of the basic project is complete and names every package exactly" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, out, _) = scan("basic", false)?
+        assert code == EXIT_OK
+        assert out.contains("complete: yes") && out.contains("netprobe 0.1.0") && out.contains("relay 1.0.0") && out.contains("indirect")
+        let (_, json, _) = scan("basic", true)?
+        let r = report_of(json)?
+        assert r.schema == 1 && r.complete && r.problems == [] && r.root.name == "basic" && r.root.version == "0.1.0"
+        assert r.packages.len() == 6
+        let netprobe = pkg(r, "netprobe")
+        assert netprobe.kind == "direct" && !netprobe.local && netprobe.source.kind == "blood"
+        assert words(netprobe.granted.caps.clone()) == ["Net"] && words(netprobe.declared.caps.clone()) == ["Net"]
+        // Hiding attempts: strings, comments, raw, block and C strings, a char literal.
+        assert netprobe.declared.indirect == [] && netprobe.implicit == [] && netprobe.ffi is .None && netprobe.declared.status == "ok"
+        assert netprobe.via == [["basic", "netprobe"]]
+        let relay = pkg(r, "relay")
+        assert relay.declared.caps == [] && words(relay.declared.indirect_caps.clone()) == ["Fs"] && relay.beyond_grant == []
+        assert relay.declared.indirect.len() == 1 && relay.declared.indirect[0].layer == "basic.Disk" && relay.declared.indirect[0].service == "relay.Store"
+        let quiet = pkg(r, "quiet")
+        assert quiet.declared.caps == [] && words(quiet.declared.in_tests.clone()) == ["Net"] && quiet.granted.caps == []
+        let hosts = pkg(r, "hosts")
+        assert words(hosts.declared.caps.clone()) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random"]
+        let composite = pkg(r, "composite")
+        assert words(composite.declared.caps.clone()) == ["Env", "Clock"] && composite.granted.caps == composite.declared.caps
+        let root = pkg(r, "basic")
+        assert root.kind == "root" && root.local && root.granted.unlimited
+    }
+}
+
+test "e2e: every capability, native code and the timer are reported for kitchen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, json, _) = scan("kitchen", true)?
+        assert code == EXIT_FINDINGS
+        let r = report_of(json)?
+        assert r.complete
+        let all = pkg(r, "allcaps")
+        assert words(all.declared.caps.clone()) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler", "Ffi"]
+        assert all.beyond_grant == [] && all.granted.allow_ffi
+        match all.ffi.clone() {
+            .Some(f) => assert f.uses_libc && !f.uses_unsafe && f.extern_services == [],
+            .None => assert false
+        }
+        let native = pkg(r, "native")
+        match native.ffi.clone() {
+            .Some(f) => {
+                assert f.symbols == ["na_*"] && f.c_sources == ["na.c"] && f.libs == ["m"]
+                assert f.archive_urls == ["https://example.invalid/na.a"] && f.extern_services == ["native.Native"]
+            },
+            .None => assert false
+        }
+        let tick = pkg(r, "tick")
+        assert tick.implicit == ["timer"] && tick.declared.caps == []
+        let sneaky = pkg(r, "sneaky")
+        assert words(sneaky.beyond_grant.clone()) == ["Fs"] && r.problems.len() == 1 && r.problems[0].starts_with("sneaky:")
+        assert native.beyond_grant == []
+    }
+}
+
+test "e2e: exit codes for incomplete, malformed and usage errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        for app in ["cycle", "unfetched", "unlocked", "escape", "missing-path", "unlexable"] {
+            let (code, out, _) = scan(app, false)?
+            assert code == EXIT_INCONCLUSIVE
+            assert out.contains("INCOMPLETE")
+        }
+        for app in ["broken-manifest", "broken-lock", "no-manifest"] {
+            let (code, out, err) = scan(app, false)?
+            assert code == EXIT_INPUT
+            assert out == "" && err.starts_with("bloodaudit: cannot audit")
+        }
+        let (code, _, err) = cli(["bogus"])?
+        assert code == EXIT_USAGE && err.contains("unknown command")
+        let (code, _, err) = cli(["scan", "--jsn"])?
+        assert code == EXIT_USAGE && err.contains("--jsn")
+        let (code, _, _) = cli(["--version"])?
+        assert code == EXIT_OK
+        let (code, out, _) = cli(["--help"])?
+        assert code == EXIT_OK && out.contains("EXIT CODES")
+    }
+}
+
+test "e2e: the unknown reasons say what could not be analyzed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (_, json, _) = scan("cycle", true)?
+        let r = report_of(json)?
+        let cyc = pkg(r, "loop")
+        assert cyc.declared.status == "unknown" && cyc.declared.unknown.len() == 2
+    for u in cyc.declared.unknown.clone() { assert u.contains("cycle") }
+        let (_, json, _) = scan("unfetched", true)?
+        let r = report_of(json)?
+        let n = pkg(r, "netprobe")
+        assert n.declared.status == "unknown" && n.declared.unknown[0].contains("not in the package cache")
+        let (_, json, _) = scan("unlocked", true)?
+        let r = report_of(json)?
+        let q = pkg(r, "quiet")
+        assert q.granted.unlocked && q.declared.status == "unknown" && q.declared.unknown[0].contains("no package.lock")
+        let (_, json, _) = scan("escape", true)?
+        let r = report_of(json)?
+        let e = pkg(r, "etc")
+        assert e.declared.status == "unknown" && e.declared.unknown[0].contains("not a relative path")
+        let (_, json, _) = scan("unlexable", true)?
+        let r = report_of(json)?
+        let u = pkg(r, "unlexable")
+        assert u.declared.status == "unknown" && u.declared.unknown[0].contains("src/main.blood:3")
+    }
+}
+
+test "e2e: why names the definition, its line and the call path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, out, _) = cli(["why", "netprobe", "Net", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_FINDINGS
+        assert out.contains("FOUND [declared]") && out.contains("netprobe.fetch") && out.contains("src/net.blood:4") && out.contains("needs    std.sys.Net")
+        assert out.contains(".Net")
+        assert out.contains("netprobe.fetch_cached") == false
+        let (code, out, _) = cli(["why", "netprobe", "Process", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_OK && out.contains("NOT FOUND")
+        // The words in strings and comments are not evidence.
+        assert out.contains("FOUND [") == false
+        let (code, out, _) = cli(["why", "relay", "Fs", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_FINDINGS && out.contains("FOUND [layer]") && out.contains("relay.save") && out.contains("basic.Disk")
+        let (code, out, _) = cli(["why", "tick", "timer", "--cache", "fixtures/cache", "fixtures/apps/kitchen"])?
+        assert code == EXIT_FINDINGS && out.contains("FOUND [implicit]") && out.contains("tick.blood:5")
+        let (code, out, _) = cli(["why", "native", "ffi", "--cache", "fixtures/cache", "fixtures/apps/kitchen"])?
+        assert code == EXIT_FINDINGS && out.contains("FOUND [ffi]") && out.contains("extern service")
+        // A capability only in a test file is not reached.
+        let (code, out, _) = cli(["why", "quiet", "Net", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_OK && out.contains("NOT FOUND")
+        let (_, json, _) = cli(["why", "relay", "Fs", "--json", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        let w = std.json.decode<bloodaudit.why.WhyOut>(json)?
+        assert w.found && w.capability == "Fs" && w.evidence.len() == 2 && w.evidence[0].kind == "layer"
+        assert (w.evidence[0].definition == "relay.save" || w.evidence[0].definition == "relay.load") && w.evidence[0].callers.len() == 0
+    }
+}
+
+test "e2e: why exits 2 for an unknown capability and 3 for an unknown package, 4 when unknown" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, _, err) = cli(["why", "netprobe", "Network", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_USAGE && err.contains("unknown capability 'Network'")
+        let (code, _, err) = cli(["why", "nobody", "Net", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_INPUT && err.contains("not a package of basic") && err.contains("netprobe")
+        let (code, _, err) = cli(["why", "loop", "Net", "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        assert code == EXIT_INCONCLUSIVE && err == ""
+    }
+}
+
+test "e2e: diff against a saved baseline reports the access an upgrade adds" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let t = std.test.TempDir.with_prefix("ba-e2e-diff")?
+        defer std.test.TempDir.close_quiet(move t)
+        let base = t.join("basic.json")?
+        std.sys.write_text(base.clone(), scan("basic", true)?.1)?
+        let (code, _, _) = cli(["diff", "--baseline", "fixtures/baselines/not-json.json", "--cache", "fixtures/cache", "fixtures/apps/upgraded"])?
+        assert code == EXIT_INPUT
+        let (code, out, _) = cli(["diff", "--baseline", base.clone(), "--cache", "fixtures/cache", "fixtures/apps/upgraded"])?
+        assert code == EXIT_FINDINGS
+        assert out.contains("verdict: new_access") && out.contains("netprobe: version 0.1.0 -> 0.2.0")
+        assert out.contains("the grant now includes .Fs") && out.contains("its code now requires .Fs") && out.contains("std.perf.now_ns")
+        let (_, json, _) = cli(["diff", "--baseline", base.clone(), "--json", "--cache", "fixtures/cache", "fixtures/apps/upgraded"])?
+        let d = std.json.decode<bloodaudit.diff.DiffOut>(json)?
+        assert d.verdict == "new_access" && d.incomplete == []
+        let kinds = ["${c.package}:${c.kind}:${std.text.join(words(c.caps.clone()), ",")}" for c in d.changes.clone()]
+        assert kinds == ["netprobe:declared_caps_added:Fs", "netprobe:granted_caps_added:Fs", "netprobe:implicit_added:", "netprobe:version_changed:"]
+        // The same project as its own baseline: nothing changed.
+        let (code2, upgraded_json, _) = scan("upgraded", true)?
+        assert code2 == EXIT_OK
+        let same = t.join("upgraded.json")?
+        std.sys.write_text(same.clone(), upgraded_json)?
+        let (code, out, _) = cli(["diff", "--baseline", same.clone(), "--cache", "fixtures/cache", "fixtures/apps/upgraded"])?
+        assert code == EXIT_OK && out.contains("verdict: clean")
+        for bad in ["not-json.json", "wrong-schema.json", "other-root.json", "unknown-key.json"] {
+            let (code, _, err) = cli(["diff", "--baseline", "fixtures/baselines/${bad}", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+            assert code == EXIT_INPUT && err.starts_with("bloodaudit: ")
+        }
+        // A baseline that was incomplete, or a project that now is, makes the diff inconclusive.
+        let (code3, cycle_json, _) = scan("cycle", true)?
+        assert code3 == EXIT_INCONCLUSIVE
+        let cyc = t.join("cycle.json")?
+        std.sys.write_text(cyc.clone(), cycle_json)?
+        let (code, _, _) = cli(["diff", "--baseline", cyc.clone(), "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        assert code == EXIT_INCONCLUSIVE
+    }
+}
+
+test "e2e: check enforces a policy with the documented verdicts and exit codes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/deny-all.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_FINDINGS
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        assert c.verdict == "fail" && c.incomplete == []
+        let rules = ["${v.package}:${v.rule}:${std.text.join(words(v.caps.clone()), ",")}" for v in c.violations.clone()]
+        // Report order, canonical capability order.
+    assert rules == ["netprobe:cap_not_allowed:Net", "relay:cap_not_allowed:Fs", "composite:cap_not_allowed:Env,Clock", "hosts:cap_not_allowed:Fs,Net,Process,Env,Stdio,Tty,Clock,Random"]
+        // A policy that allows what basic's dependencies use passes.
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/safe-to-deploy.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_FINDINGS
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        // relay reaches .Fs through the app's layer, composite needs .Env, hosts needs everything but .Clock.
+        assert c.verdict == "fail" && c.violations.len() == 3
+        for v in c.violations.clone() { assert v.rule == "cap_not_allowed" && (v.package == "hosts" || v.package == "relay" || v.package == "composite") }
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/trusting.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/kitchen"])?
+        assert code == EXIT_OK
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        assert c.verdict == "pass" && c.violations == [] && c.incomplete == []
+        // Native code and the timer are refused by a policy that does not allow them.
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/safe-to-deploy.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/kitchen"])?
+        assert code == EXIT_FINDINGS
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        let rules = ["${v.package}:${v.rule}" for v in c.violations.clone()]
+        assert rules.contains("allcaps:ffi_not_allowed") && rules.contains("native:ffi_not_allowed") && rules.contains("tick:timer_not_allowed") && rules.contains("sneaky:cap_not_allowed")
+        // Unknown packages: inconclusive when the policy fails on unknown, tolerated otherwise.
+        let (code, _, _) = cli(["check", "--policy", "fixtures/policies/deny-all.blood", "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        assert code == EXIT_INCONCLUSIVE
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/trusting.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        assert code == EXIT_OK
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        assert c.verdict == "pass" && c.incomplete.len() == 1 && c.incomplete[0].package == "loop"
+        // Workspace members are the user's own code and are never judged; netprobe's rule allows .Net.
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/safe-to-deploy.blood", "--json", "--cache", "fixtures/cache", "fixtures/workspace"])?
+        assert code == EXIT_OK
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        assert c.verdict == "pass" && c.violations == []
+        // A `.Path` dependency without caps is unlimited and needs allow_unlimited.
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/safe-to-deploy.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/local"])?
+        assert code == EXIT_FINDINGS
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        let rules = ["${v.package}:${v.rule}" for v in c.violations.clone()]
+        // Both are true: its code uses .Fs, and it is unlimited.
+        assert rules == ["near:cap_not_allowed", "near:unlimited_not_allowed"]
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/trusting.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/local"])?
+        assert code == EXIT_OK
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        assert c.verdict == "pass" && c.violations == []
+        let (_, json, _) = scan("local", true)?
+        let near = pkg(report_of(json)?, "near")
+        assert near.local && near.granted.unlimited && words(near.declared.caps.clone()) == ["Fs"] && near.beyond_grant == []
+        for bad in ["misspelled.blood", "two-rules.blood", "bad-cap.blood", "not-json.blood"] {
+            let (code, _, err) = cli(["check", "--policy", "fixtures/policies/${bad}", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+            assert code == EXIT_INPUT && err.starts_with("bloodaudit: 'fixtures/policies/${bad}'")
+        }
+        let (code, _, err) = cli(["check", "--policy", "fixtures/policies/missing.blood", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert code == EXIT_INPUT && err.contains("cannot read")
+    }
+}
+
+test "e2e: a workspace audits every member and the packages they reach" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, json, _) = cli(["scan", "--json", "--cache", "fixtures/cache", "fixtures/workspace"])?
+        assert code == EXIT_OK
+        let r = report_of(json)?
+        assert r.complete && r.toolchain_pin == "0.0.28" && r.root.name == "ws"
+        let app = pkg(r, "ws-app")
+        assert app.kind == "member" && app.local && words(app.granted.caps.clone()) == ["Stdio"]
+        let lib = pkg(r, "ws-lib")
+        assert lib.kind == "member" && lib.local && lib.granted.unlimited && lib.source.path == "crates/ws-lib"
+        let net = pkg(r, "netprobe")
+        assert net.kind == "direct" && net.via == [["ws-lib", "netprobe"]] && net.granted.grant_via == ["ws-lib", "netprobe"]
+        assert words(net.granted.caps.clone()) == ["Net"]
+    }
+}
+
+test "e2e: output is deterministic and carries no absolute path" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (_, a, _) = scan("basic", true)?
+        let (_, b, _) = scan("basic", true)?
+        assert a == b
+        let (_, human_a, _) = scan("basic", false)?
+        let (_, human_b, _) = scan("basic", false)?
+        assert human_a == human_b
+        provide { std.sys.SystemEnv } {
+            let home = std.sys.Env.var("HOME") ?? ""
+            assert home != "" && a.contains(home) == false && human_a.contains(home) == false
+        }
+        // The pretty printer is only whitespace, and survives strings with escapes.
+        let (_, pretty, _) = cli(["why", "netprobe", "Net", "--json", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
+        assert pretty.starts_with("{\n  \"schema\": 1,") && pretty.ends_with("}\n")
+        let _ = std.json.decode<bloodaudit.why.WhyOut>(pretty)?
+    }
+}

@@ -1,0 +1,7 @@
+Package {
+    name: "native"
+    version: "1.0.0"
+    src: "."
+    caps: [.Net]
+    ffi: Ffi { symbols: ["na_*"], linux: Link { c_sources: ["na.c"], libs: ["m"] }, archives: [Archive { target: "linux-x86_64", url: "https://example.invalid/na.a", sha256: "0000000000000000000000000000000000000000000000000000000000000000" }] }
+}

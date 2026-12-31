@@ -1,0 +1,22 @@
+namespace relay
+
+/// A service the package defines and asks its caller to provide.
+pub service Store {
+    fn put(item: str)
+    fn get() -> str
+}
+
+/// A layer that implements it in memory: nothing.
+pub layer Mem: Store {
+    fn put(item: str) { () }
+    fn get() -> str { "" }
+}
+
+/// Needs the service, so it reaches whatever a layer of Store reaches.
+pub fn save(s: Store, item: str) needs { Store } {
+    s.put(item)
+}
+
+pub fn load(s: Store) -> str needs { Store } {
+    s.get()
+}

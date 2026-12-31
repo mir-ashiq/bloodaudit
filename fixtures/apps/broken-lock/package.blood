@@ -1,0 +1,9 @@
+Package {
+    name: "broken-lock"
+    version: "0.1.0"
+    src: "src"
+    entry: "broken-lock.main"
+    deps: [
+        Dep { name: "quiet", source: .Blood, caps: [] }
+    ]
+}

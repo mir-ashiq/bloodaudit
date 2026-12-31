@@ -1,0 +1,6 @@
+Package {
+    name: "hosts"
+    version: "1.0.0"
+    src: "."
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random]
+}
