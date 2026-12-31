@@ -77,8 +77,17 @@ priv fn Scan.escape(mut s: Scan) -> () fails { LexError } {
         while s.i < s.src.len() && s.src.byte(s.i) != '}' { s.adv(1) }
         if s.i >= s.src.len() { fail s.fail("unterminated unicode escape") }
     }
+    // A byte escape such as `\x0C`: one or two hex digits.
+    if s.src.byte(s.i) == 'x' {
+        s.adv(1)
+        let n: u64 = 0
+        while n < 2 && s.i < s.src.len() && is_hex(s.src.byte(s.i)) { s.adv(1); n += 1 }
+        return
+    }
     s.adv(1)
 }
+
+fn is_hex(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
 
 /// Skip a quoted string body starting after the opening quote. `interp` says whether
 /// `$name` and `${..}` are interpolation (`".."` and `"""` yes, `b".."` and `c".."` no).
@@ -196,7 +205,13 @@ pub fn lex(move src: str) -> Vec<Tok> fails { LexError } {
             // number of sharps. An `r` not followed by a string is an identifier.
             let hashes: u64 = 0
             while s.at(1 + hashes) == '#' { hashes += 1 }
-            if s.at(1 + hashes) != '"' { out.push(Tok { text: "r", line, ident: true }); s.adv(1) }
+            if ident_start(s.at(1 + hashes)) {
+                // A raw identifier such as `r#test`: one identifier, kept as written.
+                let start = s.i
+                s.adv(1 + hashes)
+                while s.i < s.src.len() && ident_byte(s.src.byte(s.i)) { s.adv(1) }
+                out.push(Tok { text: s.src[start..s.i].clone(), line, ident: true })
+            } else if s.at(1 + hashes) != '"' { out.push(Tok { text: "r", line, ident: true }); s.adv(1) }
             else {
                 let start = s.i
                 s.adv(1 + hashes)

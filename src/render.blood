@@ -150,7 +150,7 @@ fn count_unknown(ps: Vec<bloodaudit.report.PackageOut>) -> u64 {
 /// The lines under DETAILS for one package: everything the table's flags stand for.
 pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
     let out: Vec<str> = []
-    let interesting = p.via.len() != 0 && p.kind != "root" || p.declared.indirect.len() != 0 || p.ffi is .Some(_) || p.implicit.len() != 0
+    let interesting = p.via.len() != 0 && p.kind != "root" || p.declared.indirect.len() != 0 || p.declared.derived.len() != 0 || p.ffi is .Some(_) || p.implicit.len() != 0
         || p.declared.status != "ok" || p.notes.len() != 0 || p.beyond_grant.len() != 0 || p.over_granted.len() != 0
         || p.declared.in_tests.len() != 0 || p.granted.test_caps.len() != 0 && p.local || p.granted.allow_callbacks.len() != 0
     if !interesting { return out }

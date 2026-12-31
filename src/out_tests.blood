@@ -9,7 +9,7 @@ pub fn mk(name: str, version: str, move granted: Vec<bloodaudit.caps.Cap>, move 
         source: bloodaudit.report.SourceOut { kind: "blood", url: "", rev: "", git_ref: "", hash: "", path: "" },
         via: [["app", name.clone()]],
         granted: bloodaudit.report.GrantedOut { unlimited: false, caps: granted, allow_ffi: false, allow_callbacks: [], test_caps: [], unlocked: false, grant_via: [] },
-        declared: bloodaudit.report.DeclaredOut { status: "ok", caps: declared, indirect: [], indirect_caps: indirect, demands: [], in_tests: [], unknown: [] },
+        declared: bloodaudit.report.DeclaredOut { status: "ok", caps: declared, indirect: [], indirect_caps: indirect, demands: [], derived: [], in_tests: [], unknown: [] },
         ffi: Option<bloodaudit.report.FfiOut>.None, implicit: [], has_main: false, beyond_grant: [], over_granted: [], notes: [],
     }
 }

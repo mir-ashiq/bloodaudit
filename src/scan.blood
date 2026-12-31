@@ -242,8 +242,10 @@ pub struct Resolved {
     pub direct: Vec<bloodaudit.caps.Cap>,
     pub indirect: Vec<Indirect>,
     pub demands: Vec<Demand>,
-    /// Unresolved names and cycles, each a reason.
+    /// Unresolved names, each a reason.
     pub unknown: Vec<str>,
+    /// Standard services needed that are derived from capabilities already held.
+    pub derived: Vec<str>,
     pub extern_services: Vec<str>,
     pub uses_libc: bool,
     pub uses_unsafe: bool,
@@ -280,6 +282,10 @@ pub fn walk_one(w: World, move r: Resolved, owner: Owner, raw: str, move path: V
     if raw == "std.Unsafe" { r.uses_unsafe = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; return r }
     if raw == "std.os.Libc" { r.uses_libc = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; return r }
     if bloodaudit.caps.std_service_is_pure(raw) { return r }
+    if bloodaudit.caps.derived_bases(raw) is .Some(_) {
+        if !r.derived.contains(raw) { r.derived.push(raw.clone()) }
+        return r
+    }
     if raw.starts_with("std.") {
         // A layer of a host service, such as std.sys.Clock.Fixed, confers that service.
         let parts = std.text.split(raw, ".")
@@ -302,13 +308,15 @@ pub fn walk_one(w: World, move r: Resolved, owner: Owner, raw: str, move path: V
     match w.find_layer(raw, ns) {
         .Some((name, lref)) => {
             if lref.site.def.composite.len() != 0 {
-                if path.contains(name) { r.unknown.push("'${def_name}' needs '${raw}', which forms a cycle through '${name}'"); return r }
+                // Already being resolved on this path: its access is the union over these
+                // layers, which this walk is computing, so re-entering it adds nothing.
+                if path.contains(name) { return r }
                 path.push(name.clone())
                 for m in lref.site.def.composite { r = walk_one(w, move r, Owner { pkg: owner.pkg.clone(), ns: lref.site.def.ns.clone(), def: owner.def.clone() }, m, path.clone()) }
                 return r
             }
             // A layer named directly: its own needs.
-            if path.contains(name) { r.unknown.push("'${def_name}' needs '${raw}', which forms a cycle through '${name}'"); return r }
+            if path.contains(name) { return r }
             path.push(name.clone())
             for n in lref.site.def.needs { r = walk_one(w, move r, Owner { pkg: lref.package.clone(), ns: lref.site.def.ns.clone(), def: owner.def.clone() }, n, path.clone()) }
             return r
@@ -323,12 +331,13 @@ pub fn walk_one(w: World, move r: Resolved, owner: Owner, raw: str, move path: V
                 if !r.extern_services.contains(name.clone()) { r.extern_services.push(name.clone()) }
                 return r
             }
-            if path.contains(name) { r.unknown.push("'${def_name}' needs '${raw}', which forms a cycle through '${name}'"); return r }
+            if path.contains(name) { return r }
             path.push(name.clone())
             let demand = Demand { service: name.clone(), layers: [] }
-            if entry.layers.len() == 0 { r.unknown.push("'${def_name}' needs '${name}', which has no layer in the dependency closure, so what it reaches is unknown") }
+            // A service no layer in the closure implements is a demand on the caller. The
+            // package's own code stays within its own needs, so nothing is unknown here.
             for lref in entry.layers {
-                let sub = Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }
+                let sub = Resolved { direct: [], indirect: [], demands: [], unknown: [], derived: [], extern_services: [], uses_libc: false, uses_unsafe: false }
                 let lname = lref.site.def.name.clone()
                 let lq = if lref.site.def.ns == "" { lname.clone() } else { "${lref.site.def.ns}.${lname}" }
                 for n in lref.site.def.needs { sub = walk_one(w, move sub, Owner { pkg: lref.package.clone(), ns: lref.site.def.ns.clone(), def: lname.clone() }, n, path.clone()) }
@@ -376,7 +385,7 @@ priv fn push_indirect(move out: Vec<Indirect>, move item: Indirect) -> Vec<Indir
 
 /// Resolve every definition of one package.
 pub fn resolve_package(w: World, f: Facts) -> Resolved {
-    let r = Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: f.libc_lines.len() != 0, uses_unsafe: f.unsafe_lines.len() != 0 }
+    let r = Resolved { direct: [], indirect: [], demands: [], unknown: [], derived: [], extern_services: [], uses_libc: f.libc_lines.len() != 0, uses_unsafe: f.unsafe_lines.len() != 0 }
     for s in f.defs {
         if s.in_test_file { continue }
         let d = s.def

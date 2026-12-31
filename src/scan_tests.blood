@@ -92,13 +92,25 @@ test "scan: a composite layer expands into its members" {
     assert r.indirect == []
 }
 
-test "scan: a cycle between services is reported, never followed forever" {
-    let src = "pub service A { fn a() -> u64 }\n\npub service B { fn b() -> u64 }\n\npub layer A.Live: A needs { B } { fn a() -> u64 { 1 } }\n\npub layer B.Live: B needs { A } { fn b() -> u64 { 2 } }\n\nfn go() -> u64 needs { A } { 1 }\n"
+test "scan: a cycle between services is followed once, and its access is the union of the layers" {
+    // `A.Live` needs `B`, `B.Live` needs `A`: a caller layers a base under one of them. What
+    // `needs { A }` reaches is every capability on the cycle, here Net through B.Live.
+    let src = "pub service A { fn a() -> u64 }\n\npub service B { fn b() -> u64 }\n\npub layer A.Live: A needs { B } { fn a() -> u64 { 1 } }\n\npub layer B.Live: B needs { A, std.sys.Net } { fn b() -> u64 { 2 } }\n\nfn go() -> u64 needs { A } { 1 }\n"
     let f = facts_of("p", [("p.blood", src)])?
     let r = resolve_package(world_of([f.clone()]), f)
-    // Each layer on the cycle reports it; none of them is followed forever.
-    assert r.unknown.len() >= 1
-    for u in r.unknown { assert u.contains("cycle") }
+    // B.Live is a layer of this package, so its own needs are also the package's direct access.
+    assert r.unknown == [] && caps_of(r) == ["Net"]
+    assert r.indirect_caps() == [bloodaudit.caps.Cap.Net]
+    // Both services on the cycle are demanded of the caller; Net is reached through B.Live
+    // from each of the three definitions that need A or B.
+    assert r.demands.len() == 2 && r.indirect.len() == 3
+    for i in r.indirect { assert i.service == "B" && i.layer == "B.Live" && i.cap == bloodaudit.caps.Cap.Net }
+    // A layer that needs the service it implements, as `sql.ReadOnly: Db needs { Db }` does,
+    // is a wrapper, not a cycle: the other layers of the service still count.
+    let src = "pub service Db { fn q() }\n\npub layer Base: Db needs { std.sys.Fs } { fn q() { () } }\n\npub layer ReadOnly: Db needs { Db } { fn q() { () } }\n\nfn use_db() needs { Db } { () }\n"
+    let f = facts_of("q", [("q.blood", src)])?
+    let r = resolve_package(world_of([f.clone()]), f)
+    assert r.unknown == [] && r.indirect_caps() == [bloodaudit.caps.Cap.Fs] && r.demands[0].layers.len() == 2
 }
 
 test "scan: an unknown service is reported as unknown, not as no access" {
@@ -107,11 +119,22 @@ test "scan: an unknown service is reported as unknown, not as no access" {
     assert caps_of(r) == [] && r.unknown.len() == 1 && r.unknown[0].contains("could not resolve")
 }
 
-test "scan: a service with no layer anywhere is reported as unknown for what it reaches" {
+test "scan: a service with no layer anywhere is a demand on the caller, not unknown access" {
+    // Nothing in the closure implements `Lonely`, so no caller can provide it yet: the
+    // package's code stays within its own needs and reaches nothing through it.
     let f = facts_of("p", [("p.blood", "pub service Lonely { fn x() -> u64 }\n\nfn f() needs { Lonely } { }\n")])?
     let r = resolve_package(world_of([f.clone()]), f)
-    assert r.demands.len() == 1 && r.demands[0].layers == []
-    assert r.unknown.len() == 1 && r.unknown[0].contains("no layer")
+    assert r.demands.len() == 1 && r.demands[0].layers == [] && r.unknown == [] && r.indirect_caps() == []
+}
+
+test "scan: derived standard services add no capability and are not unknown" {
+    let f = facts_of("p", [("p.blood", "fn a() needs { std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Caps } { }\nfn b() needs { std.sys.Net } { }\n")])?
+    let r = resolve_package(world_of([f.clone()]), f)
+    assert caps_of(r) == ["Net"] && r.unknown == []
+    // In the order the needs rows name them; the report sorts them.
+    assert r.derived == ["std.sys.Poll", "std.sys.TlsRoots", "std.sys.Signals", "std.sys.Caps"]
+    assert bloodaudit.caps.derived_bases("std.sys.Poll") == .Some([bloodaudit.caps.Cap.Net, bloodaudit.caps.Cap.Fs, bloodaudit.caps.Cap.Process, bloodaudit.caps.Cap.Tty, bloodaudit.caps.Cap.Ffi])
+    assert bloodaudit.caps.derived_bases("std.sys.TlsRoots") == .Some([bloodaudit.caps.Cap.Fs]) && bloodaudit.caps.derived_bases("std.sys.Net") == .None
 }
 
 test "scan: the cap-free timer is located even with no needs at all" {

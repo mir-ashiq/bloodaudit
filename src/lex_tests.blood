@@ -150,3 +150,25 @@ test "lex: whitespace and comments between tokens do not change them" (seed: u64
     let want: Vec<str> = ["fn", "f", "(", ")", "needs", "{", "std", ".", "sys", ".", "Net", "}", "{", "}", "/", "*", "x", "*", "/"]
     assert got == want
 }
+
+test "lex: raw identifiers are identifiers, raw strings stay strings" {
+    let toks = lex("needs { std.r#test.Asserts } x = r#region() r\"str\" r#\"#nested\"# r y")?
+    let idents: Vec<str> = [t.text.clone() for t in toks if t.ident]
+    assert idents == ["needs", "std", "r#test", "Asserts", "x", "r#region", "r", "y"]
+    let strings: Vec<str> = [t.text.clone() for t in toks if t.is_string()]
+    assert strings == ["r\"str\"", "r#\"#nested\"#"]
+    let d = bloodaudit.decls.extract("fn a() needs { std.r#test.Asserts } { () }\nfn b() needs { std.sys.Net } { () }\n")?
+    assert d.defs.len() == 2 && d.defs[0].needs == ["std.r#test.Asserts"] && d.defs[1].needs == ["std.sys.Net"]
+}
+
+test "lex: byte escapes in character literals and strings" {
+    let toks = lex("if c == '\\n' || c == '\\x0C' || c == '\\u{1F600}' { s = \"a\\x41\\u{41}b\" }")?
+    let idents: Vec<str> = [t.text.clone() for t in toks if t.ident]
+    assert idents == ["if", "c", "c", "c", "s"]
+    // Character literals produce no token; the string is one; nothing inside a literal leaks.
+    let strings: Vec<str> = [t.text.clone() for t in toks if t.is_string()]
+    assert strings == ["\"a\\x41\\u{41}b\""]
+    for t in toks { if !t.ident && !t.is_string() { assert t.text == "=" || t.text == "|" || t.text == "{" || t.text == "}" } }
+    let r = try { let _ = lex("c == '\\x")?; "" } catch { e => e.what }
+    assert r == "unterminated character literal"
+}

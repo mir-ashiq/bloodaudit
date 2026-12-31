@@ -157,3 +157,15 @@ test "decls: generic calls are still calls, and their arguments are not" {
     assert d.defs[0].calls[1].name == "wrap"
     assert d.defs[0].calls[2].name == "x.min"
 }
+
+test "decls: provide lists with arguments, shareable services with defaults, qualified names" {
+    let src = "namespace http\n\npub shareable service SseHub default SseHub.None {\n    fn is_active() -> bool { true }\n}\n\npub service http.HostLookup { fn lookup(h: str) -> str }\n\nfn run(t: Transport) needs { SseHub } {\n    let none: NoTransport = NoTransport {}\n    provide { LiveSocketTransport(t), NoHeadGateOps } { provide { AppDispatchOps } { drive(mut none) } }\n}\n\nfn later() needs { std.sys.Net } { () }\n"
+    let d = extract(src)?
+    // The two services' operations are definitions too.
+    assert d.defs.len() == 6
+    assert d.defs[0].kind == DefKind.Service && d.defs[0].name == "SseHub" && d.defs[0].ns == "http" && d.defs[0].is_pub
+    assert d.defs[2].kind == DefKind.Service && d.defs[2].name == "HostLookup" && d.defs[2].ns == "http"
+    assert d.defs[4].name == "run" && d.defs[4].needs == ["SseHub"]
+    assert d.defs[4].provides == [["LiveSocketTransport", "NoHeadGateOps"], ["AppDispatchOps"]]
+    assert d.defs[5].name == "later" && d.defs[5].needs == ["std.sys.Net"]
+}

@@ -47,6 +47,8 @@ pub struct DeclaredOut {
     pub indirect: Vec<IndirectOut>,
     pub indirect_caps: Vec<bloodaudit.caps.Cap>,
     pub demands: Vec<DemandOut>,
+    /// Standard services needed that add no capability of their own (`std.sys.Poll`, ...).
+    pub derived: Vec<str>,
     /// Capabilities named only in test files, which run under `blood test` locally.
     pub in_tests: Vec<bloodaudit.caps.Cap>,
     pub unknown: Vec<str>,
@@ -171,6 +173,10 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     for u in move unknown { if !unique.contains(u.clone()) { unique.push(u.clone()) } }
     let unknown = unique
     let status = if unknown.len() == 0 { "ok" } else { "unknown" }
+    let derived = bloodaudit.scan.sort_strings(r.derived)
+    let caps = r.direct.clone()
+    let indirect = indirect_out(r.indirect)
+    let indirect_caps = r.indirect_caps()
     let ffi = ffi_out(n.manifest, r.clone())
     // Only what the package declares itself is bounded by its grant: the compiler refuses
     // code whose needs exceed `caps`. Access through a service the caller provides is the
@@ -197,7 +203,7 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
         source: SourceOut { kind: n.source.kind.clone(), url: n.source.url.clone(), rev: n.source.rev.clone(), git_ref: n.source.git_ref.clone(), hash: n.source.hash.clone(), path: n.source.path.clone() },
         via: n.via.clone(),
         granted: GrantedOut { unlimited: n.granted.unlimited, caps: n.granted.caps.clone(), allow_ffi: n.granted.allow_ffi, allow_callbacks: n.granted.allow_callbacks.clone(), test_caps: n.granted.test_caps.clone(), unlocked: n.granted.unlocked, grant_via: n.granted.grant_via.clone() },
-        declared: DeclaredOut { status, caps: r.direct.clone(), indirect: indirect_out(r.indirect), indirect_caps: r.indirect_caps(), demands: demand_out(move r.demands), in_tests: test_caps_of(f), unknown: bloodaudit.scan.sort_strings(unknown) },
+        declared: DeclaredOut { status, caps, indirect, indirect_caps, demands: demand_out(move r.demands), derived, in_tests: test_caps_of(f), unknown },
         ffi,
         implicit,
         has_main: f.has_main,

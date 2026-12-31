@@ -91,6 +91,18 @@ pub fn host_bundle() -> Vec<Cap> {
 /// needing it is reported as a demand rather than as access. Only whole services belong
 /// here: a layer of a host service, such as `std.sys.Clock.Fixed`, confers that service's
 /// capability exactly as the service does, because the compiler charges it the same way.
+/// The standard services the compiler derives from other capabilities: `std.sys.Poll` is
+/// covered by holding any of Net, Fs, Process, Tty or Ffi; `TlsRoots` by Fs; `Signals` by
+/// Process; `Caps` and `HostTelemetry` by Ffi (`widen_derived_caps` in compiler/ir/sig.blood).
+/// Needing one adds no capability of its own, but requires at least one of these.
+pub fn derived_bases(name: str) -> Option<Vec<Cap>> {
+    if name == "std.sys.Poll" { .Some([Cap.Net, Cap.Fs, Cap.Process, Cap.Tty, Cap.Ffi]) }
+    else if name == "std.sys.TlsRoots" { .Some([Cap.Fs]) }
+    else if name == "std.sys.Signals" { .Some([Cap.Process]) }
+    else if name == "std.sys.Caps" || name == "std.sys.HostTelemetry" { .Some([Cap.Ffi]) }
+    else { .None }
+}
+
 pub fn std_service_is_pure(name: str) -> bool {
     name == "std.Log" || name == "std.mem.Arena" || name == "std.sys.MemFs" || name == "std.sys.SimFs" || name == "std.sys.SimNet"
         || name == "std.sim.SimClock" || name == "std.sim.NetEnv"

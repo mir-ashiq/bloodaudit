@@ -188,6 +188,15 @@ priv fn is_decl_keyword(t: str) -> bool {
         || t == "static" || t == "sealed"
 }
 
+/// A declaration name that may carry its namespace, `http.HostLookup`: the last
+/// segment is the name; the rest is returned as the namespace to use instead of the
+/// file's, or `""` when the name has no prefix.
+priv fn split_name(move dotted: str) -> (str, str) {
+    let parts = std.text.split(dotted, ".")
+    if parts.len() < 2 { return (dotted, "") }
+    (parts[parts.len() - 1].clone(), std.text.join(parts[0..parts.len() - 1].to_vec(), "."))
+}
+
 /// Walk a function body and collect call sites, `provide { .. }` blocks, and the
 /// lines of host-touching names. The cursor sits on the body's `{` and ends after its
 /// matching `}`. Every bracket kind is tracked so a `}` inside a `(` never ends the body.
@@ -218,7 +227,12 @@ priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u
             let names: Vec<str> = []
             while c.i < c.toks.len() && !c.is_punct("}") {
                 if c.is_punct(",") || c.is_punct("=") { c.i += 1 }
-                else { names.push(c.dotted()?); c.generics() }
+                else {
+                    // `Layer`, `Layer(args)`, `name = Layer(args)` or `Type::Layer`.
+                    names.push(c.dotted()?)
+                    c.generics()
+                    if c.is_punct("(") { c.group()? }
+                }
             }
             if !c.is_punct("}") { fail c.fail("unterminated provide list") }
             c.i += 1
@@ -318,7 +332,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
             c.i += 1
             if !c.ident_at(0) || c.toks[c.i].text != "service" { continue }
             c.i += 1
-            let name = c.dotted()?
+            let (name, sns) = split_name(c.dotted()?)
             c.skip_to_body()?
             let symbols: Vec<str> = []
             let body_start = c.i
@@ -337,9 +351,10 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
         }
         if t.text == "service" {
             c.i += 1
-            let name = c.dotted()?
+            // `service http.HostLookup` names the namespace it belongs to.
+            let (name, sns) = split_name(c.dotted()?)
             c.skip_to_body()?
-            defs.push(Def { kind: DefKind.Service, name, ns: ns.clone(), target: "", composite: [], needs: [], attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+            defs.push(Def { kind: DefKind.Service, name, ns: if sns == "" { ns.clone() } else { sns }, target: "", composite: [], needs: [], attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
             stack.push(Container { kind: "service", body_depth: depth + 1 })
             depth += 1
             c.i += 1

@@ -96,7 +96,7 @@ test "e2e: every capability, native code and the timer are reported for kitchen"
 
 test "e2e: exit codes for incomplete, malformed and usage errors" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
-        for app in ["cycle", "unfetched", "unlocked", "escape", "missing-path", "unlexable"] {
+        for app in ["unfetched", "unlocked", "escape", "missing-path", "unlexable"] {
             let (code, out, _) = scan(app, false)?
             assert code == EXIT_INCONCLUSIVE
             assert out.contains("INCOMPLETE")
@@ -119,11 +119,11 @@ test "e2e: exit codes for incomplete, malformed and usage errors" {
 
 test "e2e: the unknown reasons say what could not be analyzed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        // A cycle between services resolves; it is not unknown.
         let (_, json, _) = scan("cycle", true)?
         let r = report_of(json)?
         let cyc = pkg(r, "loop")
-        assert cyc.declared.status == "unknown" && cyc.declared.unknown.len() == 2
-    for u in cyc.declared.unknown.clone() { assert u.contains("cycle") }
+        assert cyc.declared.status == "ok" && cyc.declared.unknown == [] && cyc.declared.caps == []
         let (_, json, _) = scan("unfetched", true)?
         let r = report_of(json)?
         let n = pkg(r, "netprobe")
@@ -176,8 +176,9 @@ test "e2e: why exits 2 for an unknown capability and 3 for an unknown package, 4
         assert code == EXIT_USAGE && err.contains("unknown capability 'Network'")
         let (code, _, err) = cli(["why", "nobody", "Net", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
         assert code == EXIT_INPUT && err.contains("not a package of basic") && err.contains("netprobe")
+        // A cycle between services is resolved, so the answer is definite: not found.
         let (code, _, err) = cli(["why", "loop", "Net", "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
-        assert code == EXIT_INCONCLUSIVE && err == ""
+        assert code == EXIT_OK && err == ""
     }
 }
 
@@ -209,12 +210,12 @@ test "e2e: diff against a saved baseline reports the access an upgrade adds" {
             let (code, _, err) = cli(["diff", "--baseline", "fixtures/baselines/${bad}", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
             assert code == EXIT_INPUT && err.starts_with("bloodaudit: ")
         }
-        // A baseline that was incomplete, or a project that now is, makes the diff inconclusive.
-        let (code3, cycle_json, _) = scan("cycle", true)?
+        // A baseline that was incomplete makes the diff inconclusive even when nothing changed.
+        let (code3, cycle_json, _) = scan("unfetched", true)?
         assert code3 == EXIT_INCONCLUSIVE
-        let cyc = t.join("cycle.json")?
+        let cyc = t.join("unfetched.json")?
         std.sys.write_text(cyc, cycle_json)?
-        let (code, _, _) = cli(["diff", "--baseline", cyc.clone(), "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        let (code, _, _) = cli(["diff", "--baseline", cyc.clone(), "--cache", "fixtures/cache", "fixtures/apps/unfetched"])?
         assert code == EXIT_INCONCLUSIVE
     }
 }
@@ -246,12 +247,12 @@ test "e2e: check enforces a policy with the documented verdicts and exit codes" 
         let rules = ["${v.package}:${v.rule}" for v in c.violations.clone()]
         assert rules.contains("allcaps:ffi_not_allowed") && rules.contains("native:ffi_not_allowed") && rules.contains("tick:timer_not_allowed") && rules.contains("sneaky:cap_not_allowed")
         // Unknown packages: inconclusive when the policy fails on unknown, tolerated otherwise.
-        let (code, _, _) = cli(["check", "--policy", "fixtures/policies/deny-all.blood", "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        let (code, _, _) = cli(["check", "--policy", "fixtures/policies/deny-all.blood", "--cache", "fixtures/cache", "fixtures/apps/unfetched"])?
         assert code == EXIT_INCONCLUSIVE
-        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/trusting.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/trusting.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/unfetched"])?
         assert code == EXIT_OK
         let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
-        assert c.verdict == "pass" && c.incomplete.len() == 1 && c.incomplete[0].package == "loop"
+        assert c.verdict == "pass" && c.incomplete.len() == 1 && c.incomplete[0].package == "netprobe"
         // Workspace members are the user's own code and are never judged; netprobe's rule allows .Net.
         let (code, json, _) = cli(["check", "--policy", "fixtures/policies/safe-to-deploy.blood", "--json", "--cache", "fixtures/cache", "fixtures/workspace"])?
         assert code == EXIT_OK

@@ -69,7 +69,7 @@ fn reaches_indirect(r: bloodaudit.scan.Resolved, t: Target) -> bool {
 fn needs_for(w: bloodaudit.scan.World, pkg: str, ns: str, def: str, needs: Vec<str>, t: Target) -> Vec<str> {
     let out: Vec<str> = []
     for raw in needs {
-        let r = bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }
+        let r = bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], derived: [], extern_services: [], uses_libc: false, uses_unsafe: false }
         let r = bloodaudit.scan.walk_one(w, move r, bloodaudit.scan.Owner { pkg: pkg.clone(), ns: ns.clone(), def: def.clone() }, raw, [])
         if reaches_direct(r, t) || reaches_indirect(r, t) { out.push(raw.clone()) }
     }
@@ -177,7 +177,7 @@ pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaud
         let d = s.def
         if d.needs.len() == 0 { continue }
         let def = bloodaudit.scan.qualified(d.ns, d.name)
-        let r = bloodaudit.scan.walk_needs(w, bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }, bloodaudit.scan.Owner { pkg: pkg.name.clone(), ns: d.ns.clone(), def: def.clone() }, d.needs)
+        let r = bloodaudit.scan.walk_needs(w, bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], derived: [], extern_services: [], uses_libc: false, uses_unsafe: false }, bloodaudit.scan.Owner { pkg: pkg.name.clone(), ns: d.ns.clone(), def: def.clone() }, d.needs)
         // Whatever could not be resolved is reported even when nothing reaches the target.
         for u in r.unknown { unknown.push(u.clone()) }
         let hits = needs_for(w, pkg.name, d.ns, def, d.needs, target)

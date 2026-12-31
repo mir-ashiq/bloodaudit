@@ -313,10 +313,10 @@ pub fn load(move root_dir: str, cache_override: str) -> Project needs { std.sys.
         let .Some(parent) = graph_find(nodes, current) else { continue }
         if parent.kind is NodeKind.Member && parent.local == false { continue }
         let root_parent = parent.kind is NodeKind.Root || parent.kind is NodeKind.Member
-        let ordinary = node_deps(parent, root_parent)
+        let ordinary = node_deps(ctx, parent, root_parent)
         let tests = node_test_deps(parent, root_parent)
-        for d in ordinary { add_dep(ctx, mut nodes, mut queue, parent, d, false)? }
-        for d in tests { add_dep(ctx, mut nodes, mut queue, parent, d, root_parent)? }
+        for d in move ordinary { add_dep(ctx, mut nodes, mut queue, parent, move d, false)? }
+        for d in move tests { add_dep(ctx, mut nodes, mut queue, parent, move d, root_parent)? }
     }
     for i in 0..nodes.len() {
         if nodes[i].kind is NodeKind.Root { continue }
@@ -334,10 +334,18 @@ priv fn graph_find(nodes: Vec<Node>, name: str) -> Option<Node> {
 }
 
 /// A package's ordinary dependencies, from its manifest when it has one.
-priv fn node_deps(n: Node, root_parent: bool) -> Vec<bloodaudit.manifest.DepSpec> {
+/// The ordinary dependencies of a package: its manifest's, or, when its sources were not
+/// fetched, the names its lock entry records.
+priv fn node_deps(ctx: Ctx, n: Node, root_parent: bool) -> Vec<bloodaudit.manifest.DepSpec> {
     match n.manifest {
         .Some(m) => m.deps.clone(),
-        .None => []
+        .None => match ctx.lock {
+            .None => [],
+            .Some(lock) => match lock_find(lock, n.name) {
+                .None => [],
+                .Some(entry) => [bloodaudit.manifest.DepSpec { name, source: bloodaudit.manifest.DepSource.Blood, caps: [], allow_ffi: false, allow_callbacks: [] } for name in move entry.deps]
+            }
+        }
     }
 }
 
@@ -352,29 +360,34 @@ priv fn node_test_deps(n: Node, root_parent: bool) -> Vec<bloodaudit.manifest.De
 
 /// Resolve one dependency edge from `parent`: add the package when it is new, or add
 /// this chain to the known package.
-pub fn add_dep(ctx: Ctx, mut nodes: Vec<Node>, mut queue: Vec<str>, parent: Node, spec: bloodaudit.manifest.DepSpec, from_test: bool) -> () needs { std.sys.Fs } fails { ProjectError } {
+pub fn add_dep(ctx: Ctx, mut nodes: Vec<Node>, mut queue: Vec<str>, parent: Node, move spec: bloodaudit.manifest.DepSpec, from_test: bool) -> () needs { std.sys.Fs } fails { ProjectError } {
+    // A fetched package's dependency written without a `source` is a first-party package
+    // that the lock pins like any other, not a member of the audited workspace.
+    let actual = if parent.local || !(spec.source is bloodaudit.manifest.DepSource.Workspace) { spec } else {
+        bloodaudit.manifest.DepSpec { name: spec.name, source: bloodaudit.manifest.DepSource.Blood, caps: spec.caps, allow_ffi: spec.allow_ffi, allow_callbacks: spec.allow_callbacks }
+    }
     let parent_chain: Vec<str> = if parent.kind is NodeKind.Root { [ctx.root_name.clone()] } else if parent.kind is NodeKind.Member { [parent.name.clone()] } else { parent.via[0].clone() }
     let chain = parent_chain.clone()
-    chain.push(spec.name.clone())
-    if index_of(nodes, spec.name) is .Some(_) {
-        merge_dep(mut nodes, mut queue, spec, chain, from_test)
+    chain.push(actual.name.clone())
+    if index_of(nodes, actual.name) is .Some(_) {
+        merge_dep(mut nodes, mut queue, actual, chain, from_test)
         return
     }
     let is_test_edge = from_test || parent.kind is NodeKind.TestOnly
     let node = Node {
-        name: spec.name.clone(),
+        name: actual.name.clone(),
         kind: if is_test_edge { NodeKind.TestOnly } else if parent.kind is NodeKind.Root || parent.kind is NodeKind.Member { NodeKind.Direct } else { NodeKind.Transitive },
         version: "",
-        source: SrcInfo { kind: spec.source.kind_word(), url: "", rev: "", git_ref: "", hash: "", path: "" },
+        source: SrcInfo { kind: actual.source.kind_word(), url: "", rev: "", git_ref: "", hash: "", path: "" },
         via: [chain],
         granted: Granted { unlimited: false, caps: [], allow_ffi: false, allow_callbacks: [], test_caps: [], grant_via: [], unlocked: false },
         manifest: .None, src_dir: .None, local: false, problems: []
     }
     // A `.Path` dependency is relative to the package that declares it.
     let parent_dir = parent.src_dir.clone() ?? ctx.root_dir.clone()
-    let node = describe(ctx, move node, spec, parent_dir)?
+    let node = describe(ctx, move node, actual, parent_dir)?
     nodes.push(node)
-    queue.push(spec.name.clone())
+    queue.push(actual.name.clone())
 }
 
 priv fn merge_dep(mut nodes: Vec<Node>, mut queue: Vec<str>, spec: bloodaudit.manifest.DepSpec, chain: Vec<str>, from_test: bool) {
