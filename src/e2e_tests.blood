@@ -53,7 +53,10 @@ test "e2e: scan of the basic project is complete and names every package exactly
         assert netprobe.via == [["basic", "netprobe"]]
         let relay = pkg(r, "relay")
         assert relay.declared.caps == [] && words(relay.declared.indirect_caps) == ["Fs"] && relay.beyond_grant == []
-        assert relay.declared.indirect.len() == 1 && relay.declared.indirect[0].layer == "basic.Disk" && relay.declared.indirect[0].service == "relay.Store"
+        // One entry for each definition whose row reaches .Fs: save and load.
+        assert relay.declared.indirect.len() == 2
+        for i in relay.declared.indirect.clone() { assert i.layer == "basic.Disk" && i.service == "relay.Store" && (i.def == "relay.save" || i.def == "relay.load") }
+        assert relay.declared.indirect[0].def != relay.declared.indirect[1].def
         let quiet = pkg(r, "quiet")
         assert quiet.declared.caps == [] && words(quiet.declared.in_tests) == ["Net"] && quiet.granted.caps == []
         let hosts = pkg(r, "hosts")

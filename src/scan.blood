@@ -407,9 +407,11 @@ pub fn walk_one(w: World, move r: Resolved, owner: Owner, raw: str, move path: V
                 let sub = Resolved { direct: [], indirect: [], demands: [], unknown: [], derived: [], extern_services: [], uses_libc: false, uses_unsafe: false }
                 let lname = lref.site.def.name.clone()
                 let lq = if lref.site.def.ns == "" { lname.clone() } else { "${lref.site.def.ns}.${lname}" }
-                for n in lref.site.def.needs { sub = walk_one(w, move sub, Owner { pkg: lref.package.clone(), ns: lref.site.def.ns.clone(), def: lname.clone() }, n, path.clone()) }
+                // Everything the layer reaches is evidence about the definition whose row
+                // named the service, however many services further down it is found.
+                for n in lref.site.def.needs { sub = walk_one(w, move sub, Owner { pkg: lref.package.clone(), ns: lref.site.def.ns.clone(), def: def_name.clone() }, n, path.clone()) }
                 for c in sub.direct { r.indirect = push_indirect(move r.indirect, Indirect { cap: c, service: name.clone(), layer: lq.clone(), package: lref.package.clone(), def: def_name.clone() }) }
-                for i in sub.indirect { r.indirect.push(i.clone()) }
+                for i in sub.indirect { r.indirect = push_indirect(move r.indirect, i.clone()) }
                 for u in sub.unknown { r.unknown.push(u.clone()) }
                 let caps = sub.direct.clone()
                 for i in sub.indirect { if !caps.contains(i.cap) { caps.push(i.cap) } }
@@ -442,9 +444,11 @@ priv fn push_cap(mut caps: Vec<bloodaudit.caps.Cap>, c: bloodaudit.caps.Cap) {
 
 /// Add `item` unless the same capability is already reached through the same service
 /// and layer; its `def` and `package` then stay those of the first path found.
+/// One entry per definition, capability, service and layer: every definition whose row
+/// reaches a capability through a layer is on record, once.
 priv fn push_indirect(move out: Vec<Indirect>, move item: Indirect) -> Vec<Indirect> {
     for i in 0..out.len() {
-        if out[i].cap == item.cap && out[i].service == item.service && out[i].layer == item.layer { return out }
+        if out[i].cap == item.cap && out[i].service == item.service && out[i].layer == item.layer && out[i].def == item.def { return out }
     }
     out.push(item)
     out

@@ -97,8 +97,17 @@ From the second round (trying to fool it, and running it on the real project aga
   suppressed the "granted but unused" claim everywhere.
 - A package naming `std.sys.TlsRoots` was told its `.Fs` grant was unused, although
   `.Fs` is what confers that service.
-- The human output printed one `indirect` line per definition (57 for one route in
-  `http`) and one native source per build target.
+- The per-definition evidence of access through a service was incomplete: an entry
+  was dropped whenever an earlier one had the same capability, service and layer,
+  whoever it came from, and entries found one service further down were filed under
+  the layer's name. Of `http`'s 335 definitions that reach a capability through a
+  service, 3 were on record; the route to native code through `tls.Tls` was shown for
+  57 definitions instead of 306. The set of capabilities was right throughout, which
+  is why every earlier check passed. One entry is now kept per definition, and `why`
+  names the layer and its package for each.
+- The human output printed one `indirect` line per definition without saying which
+  definition, and one native source per build target. Lines are now grouped with the
+  number of definitions behind them, and native lists hold each name once.
 - The note on a package with an entry point did not say that the compiler refuses a
   fetched package's entry point a system layer, which it does.
 

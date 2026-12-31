@@ -185,13 +185,15 @@ pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaud
         let path: Vec<str> = [def.clone()]
         for h in hits {
             path.push("needs ${h}")
-            match target {
-                Target.Capability { cap } => {
+            // Name the layer of the service that needs the target, and the package it is in.
+            let wanted: Option<bloodaudit.caps.Cap> = match target { Target.Capability { cap } => .Some(cap), Target.Native => .Some(bloodaudit.caps.Cap.Ffi), _ => .None }
+            match wanted {
+                .Some(c) => {
                     for i in r.indirect {
-                        if bloodaudit.caps.Cap.word(i.cap) == bloodaudit.caps.Cap.word(cap) && i.def == def { path.push("via layer ${i.layer}") }
+                        if i.cap == c && i.def == def { path.push("via layer ${i.layer} (${i.package})") }
                     }
                 }
-                _ => ()
+                .None => ()
             }
         }
         path.push(target.word())
