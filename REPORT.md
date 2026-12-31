@@ -15,16 +15,20 @@ It never runs the compiler or any audited code.
 | `src/manifest.blood`, `graph.blood` | Manifest, workspace and lock reader; the dependency graph (direct, transitive, test-only, workspace members, `.Path`, fetched) |
 | `src/report.blood`, `diff.blood`, `policy.blood`, `why.blood` | The report model and JSON; baseline comparison; policy reading and check; evidence and call paths |
 | `src/render.blood`, `main.blood` | Human output; the command line with exit codes 0–5 |
-| `src/*_tests.blood` | 121 tests: unit, property (`std.Tape` seeds) and end-to-end with captured output |
-| `fixtures/` | 12 fake packages and 15 audited projects, with `README.md` stating what each must produce |
+| `src/*_tests.blood` | 126 tests: unit, property (`std.Tape` seeds) and end-to-end with captured output |
+| `fixtures/` | 16 fake packages and 17 audited projects, with `README.md` stating what each must produce |
 | `scripts/` | Fixture generator and two differential checks against the compiler |
 | `README.md`, `DESIGN.md`, `RESEARCH.md`, `LICENSE`, `.github/workflows/ci.yml`, `examples/` | Documentation, MIT license, CI, three policies |
 
-Lines of Blood: about 5,500 in `src/` (1,700 of them tests).
+Lines of Blood: about 5,850 in `src/` (1,800 of them tests).
 
 ## Tested, and the result
 
-- `blood check` clean; `blood test`: **121 passed, 0 failed**; `blood lint`: **0 findings**.
+- `blood check` clean; `blood test`: **126 passed, 0 failed**; `blood lint`: **0 findings**.
+- **From a fresh clone**, in an empty home directory, with Blood installed by its own
+  installer from source control rather than a kept binary: build, all 126 tests, lint and
+  the command-line assertions of the CI workflow pass. Every step of `.github/workflows/ci.yml`
+  was run this way in order, on the final commit.
 - **Exit codes** 0, 1, 2, 3 and 4 are each asserted end to end for the commands that
   produce them (exit 5 is the internal-error path and has no fixture).
 - **Against the compiler, on a real project with 16 locked dependencies** (`csv`,
@@ -50,6 +54,24 @@ Lines of Blood: about 5,500 in `src/` (1,700 of them tests).
   crashes the tool or is reported as safe.
 - **Determinism**: two scans of the same project produce identical bytes, and no
   absolute path appears in the output.
+- **Trying to fool it.** Each route below was written as a package and given to the
+  compiler as an external dependency; what it accepts is kept as
+  `fixtures/apps/tricks`, with an end-to-end test.
+
+  | Route | Result |
+  |---|---|
+  | A closure that needs `Net` | charged by the compiler to the enclosing function; the row is read |
+  | A trait impl method, or a service operation, with a `needs` row | refused by the compiler ("traits are strictly pure") |
+  | A generic function | cannot carry a `needs` row of its own; nothing to hide |
+  | `provide { std.sys.Net.Live }` inside a function | refused without `needs { std.sys.Net }` |
+  | The same in the entry point of a fetched package | refused outright (`service_wiring`); calling a package's `main` is refused too |
+  | A standard-library extern service other than `Libc` (`std.os.Argv`, ...) | charged as native code, needs `allow_ffi`; reported by name |
+  | A manifest claiming `caps` beyond the grant | `blood pkg lock` refuses (`CapEscalation`); bloodaudit reports it |
+  | A manifest claiming `trust: .Std` | discarded by the compiler for fetched packages |
+  | Cap-free counters (`std.perf.steps`, `thread_id`, `heap_allocs`) | listed as implicit; `allow_timer: false` refuses them |
+  | A third-party deriver (`@derive(http.Api)`) | named in the report; no "unused grant" claim for that package |
+
+  No route produced a false safe verdict.
 
 ## Found and fixed by this verification
 
@@ -63,12 +85,37 @@ namespace-qualified declarations named wrongly; cycles and layer-less services r
 as unknown. Also from the attacker review: control characters in file names are no
 longer printed, and a manifest `src` that leaves the package is refused.
 
+From the second round (trying to fool it, and running it on the real project again):
+
+- The twelve extern services of the standard library other than `Libc` were not
+  recognised: a package needing `std.os.Argv` was reported as unresolved rather than as
+  native code. Now classified by name.
+- `allow_timer: false` passed a package reading `std.perf.steps`, a counter that serves
+  as a clock. The rule now covers every counter.
+- `@derive(Copy)` and `@derive(Eq)`, the compiler's own derives, were taken for
+  third-party code generation. That named them in a note on nearly every package and
+  suppressed the "granted but unused" claim everywhere.
+- A package naming `std.sys.TlsRoots` was told its `.Fs` grant was unused, although
+  `.Fs` is what confers that service.
+- The human output printed one `indirect` line per definition (57 for one route in
+  `http`) and one native source per build target.
+- The note on a package with an entry point did not say that the compiler refuses a
+  fetched package's entry point a system layer, which it does.
+
 ## Not tested
 
-- The GitHub Actions workflow was written but not run.
-- Windows and macOS.
-- A real `.Git` dependency: the reader handles the shape and no first-party package
-  uses it, so nothing exercised it end to end.
+- **The GitHub Actions workflow has not run on GitHub.** Every push to the private
+  repository produced a run that GitHub refused to start: "The job was not started
+  because recent account payments have failed or your spending limit needs to be
+  increased." That is an account setting, not a defect in the workflow, whose steps pass
+  from a fresh clone as described above. Actions on a public repository is not billed
+  this way; until the account's billing is fixed, the first green run can only follow
+  the repository becoming public.
+- **Any compiler other than Blood 0.0.28**, on which every rule was established.
+- Windows and macOS: only Linux on x86_64 was used.
+- A remote `.Git` dependency: the reader handles the shape, and the fooling experiments
+  locked and checked a local git-backed package, but no package fetched from a remote
+  repository was audited.
 - A tampered package cache (sources that do not match the lock's hash). The report
   would describe the tampered sources as the declared view; the granted view comes from
   the lock and is unaffected.
@@ -82,7 +129,11 @@ what native code does is unknown by construction. A dependency whose sources are
 the package cache is `UNKNOWN`, and so is anything the lexer cannot read; the tool
 exits 4 rather than guessing. The baseline is the trust anchor for `diff`: review it
 like code. The compiler's rules are those of a pre-alpha language and will change;
-`RESEARCH.md` records exactly which version was observed.
+`RESEARCH.md` records exactly which version was observed, and `scan` marks a project
+that pins another toolchain. The claims bloodaudit makes about grants are deliberately
+narrow: "unused" means no `needs` row, no derived service the package names and no
+recognised deriver accounts for the grant, and it is never made for a package with
+native code.
 
 ## Decisions made along the way
 
