@@ -1,0 +1,10 @@
+/// bloodaudit: a capability auditor for Blood dependencies. It reads manifests, the lock
+/// file and dependency sources, and never builds, fetches or runs the audited project.
+Package {
+    name: "bloodaudit"
+    version: "0.1.0"
+    src: "src"
+    entry: "bloodaudit.main"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs, .Env, .Stdio]
+}

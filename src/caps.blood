@@ -1,0 +1,108 @@
+/// The capability vocabulary. Ten capabilities can be written in a manifest; the rest
+/// are internal bits the compiler derives from them (see `widen_derived_caps` in
+/// `compiler/ir/sig.blood`). bloodaudit reports the ten manifest words plus `Ffi`, and
+/// treats the derived bits as implied by their base, exactly as the compiler does.
+namespace bloodaudit.caps
+
+/// A host capability. The declaration order is the canonical report order.
+@derive(Eq, Copy)
+pub enum Cap {
+    Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler, Ffi
+}
+
+/// The manifest word for `c`: `Fs`, `Net`, ... `Ffi` is never a manifest word, but it
+/// is the word the compiler's diagnostics use for `allow_ffi`.
+pub fn Cap.word(c: Cap) -> str {
+    match c {
+        Cap.Fs => "Fs", Cap.Net => "Net", Cap.Process => "Process", Cap.Env => "Env", Cap.Stdio => "Stdio", Cap.Tty => "Tty",
+        Cap.Clock => "Clock", Cap.Random => "Random", Cap.Db => "Db", Cap.Scheduler => "Scheduler", Cap.Ffi => "Ffi"
+    }
+}
+
+/// The capability a manifest word names, or `.None` for any other word.
+pub fn parse(word: str) -> Option<Cap> {
+    for c in [Cap.Fs, Cap.Net, Cap.Process, Cap.Env, Cap.Stdio, Cap.Tty, Cap.Clock, Cap.Random, Cap.Db, Cap.Scheduler] {
+        if Cap.word(c) == word { return .Some(c) }
+    }
+    .None
+}
+
+/// Whether `caps` holds `c`.
+pub fn has(caps: Vec<Cap>, c: Cap) -> bool { caps.contains(c) }
+
+/// Every capability of `a` that is not in `b`, in canonical order.
+pub fn minus(a: Vec<Cap>, b: Vec<Cap>) -> Vec<Cap> {
+    let out: Vec<Cap> = []
+    for c in a {
+        if !b.contains(c) && !out.contains(c) { out.push(c) }
+    }
+    out
+}
+
+/// `a` and `b` without repeats, in canonical order.
+pub fn union(a: Vec<Cap>, b: Vec<Cap>) -> Vec<Cap> {
+    let out: Vec<Cap> = []
+    for c in a { if !out.contains(c) { out.push(c) } }
+    for c in b { if !out.contains(c) { out.push(c) } }
+    out
+}
+
+/// The canonical order: by declaration.
+pub fn sorted(caps: Vec<Cap>) -> Vec<Cap> {
+    let out: Vec<Cap> = []
+    for c in [Cap.Fs, Cap.Net, Cap.Process, Cap.Env, Cap.Stdio, Cap.Tty, Cap.Clock, Cap.Random, Cap.Db, Cap.Scheduler, Cap.Ffi] {
+        if caps.contains(c) { out.push(c) }
+    }
+    out
+}
+
+/// The words for `caps`, in canonical order.
+pub fn words(caps: Vec<Cap>) -> Vec<str> { [Cap.word(c) for c in caps] }
+
+/// `[.Fs, .Net]` as a manifest list, in canonical order.
+pub fn manifest_list(caps: Vec<Cap>) -> str {
+    let parts: Vec<str> = []
+    for c in sorted(caps) { parts.push(".${Cap.word(c)}") }
+    "[${std.text.join(parts, ", ")}]"
+}
+
+/// Capabilities that, together, let a package read private data and send it away.
+pub const EXFILTRATION_PAIR: (Cap, Cap) = (Cap.Fs, Cap.Net)
+
+/// Whether `caps` can both read files and reach the network.
+pub fn can_exfiltrate(caps: Vec<Cap>) -> bool { caps.contains(Cap.Fs) && caps.contains(Cap.Net) }
+
+/// The standard host services and the capability each confers, from the compiler's
+/// `SERVICE_CAPS` table. `std.sys.Host` is handled separately as a bundle.
+pub fn std_service_cap(name: str) -> Option<Cap> {
+    if name == "std.sys.Fs" { .Some(Cap.Fs) }
+    else if name == "std.sys.Net" || name == "std.sys.Dns" || name == "std.sys.Unix" { .Some(Cap.Net) }
+    else if name == "std.sys.Process" { .Some(Cap.Process) }
+    else if name == "std.sys.Env" { .Some(Cap.Env) }
+    else if name == "std.sys.Stdio" { .Some(Cap.Stdio) }
+    else if name == "std.sys.Tty" { .Some(Cap.Tty) }
+    else if name == "std.sys.Clock" { .Some(Cap.Clock) }
+    else if name == "std.sys.Random" { .Some(Cap.Random) }
+    else if name == "std.sys.Db" { .Some(Cap.Db) }
+    else if name == "std.tasks.Tasks" || name == "std.sys.Threads" { .Some(Cap.Scheduler) }
+    else { .None }
+}
+
+/// The capabilities behind `needs { std.sys.Host }`, the lazily charged bundle: every
+/// stateless member it covers except the ones that need `ffi`.
+pub fn host_bundle() -> Vec<Cap> {
+    [Cap.Fs, Cap.Net, Cap.Process, Cap.Env, Cap.Stdio, Cap.Tty, Cap.Clock, Cap.Random]
+}
+
+/// Whether `name` is a standard service that confers no capability by itself, so that
+/// needing it is reported as a demand rather than as access.
+pub fn std_service_is_pure(name: str) -> bool {
+    name == "std.Log" || name == "std.mem.Arena" || name == "std.sys.MemFs" || name == "std.sys.SimFs" || name == "std.sys.SimNet"
+        || name == "std.sys.Clock.Test" || name == "std.sys.Clock.Fixed" || name == "std.sys.Random.Fixed" || name == "std.sys.Fs.Empty"
+        || name == "std.sim.SimClock" || name == "std.sim.NetEnv" || name == "std.sys.Stdio.Null" || name == "std.sys.Stdio.Capture"
+}
+
+/// Whether `name` is a standard host service or bundle at all.
+pub fn is_std_host_service(name: str) -> bool {
+    std_service_cap(name) is .Some(_) || name == "std.sys.Host" || name == "std.Unsafe" || name == "std.os.Libc"
+}

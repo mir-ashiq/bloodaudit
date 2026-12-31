@@ -1,0 +1,140 @@
+namespace bloodaudit.decls
+
+priv fn find(defs: Vec<Def>, name: str) -> Def {
+    for d in defs {
+        if d.name == name { return d.clone() }
+    }
+    assert false
+    Def { kind: DefKind.Fn, name: "", ns: "", target: "", composite: [], needs: [], attrs: [], symbols: [], line: 0, is_pub: false, calls: [], provides: [] }
+}
+
+priv fn names(defs: Vec<Def>) -> Vec<str> { [d.name.clone() for d in defs] }
+
+test "decls: a function with a needs row, a generic header and a closure parameter" {
+    let src = "namespace schedule\n\npub fn retry<T, E>(\n    sched: Schedule,\n    seed: u64,\n    op: u64 -> Result<T, E>,\n) -> Result<T, E> needs { std.sys.Clock } fails { E } {\n    let now = std.sys.Clock.now()\n    op(now)\n}\n"
+    let f = extract(src)?
+    assert f.defs.len() == 1
+    let d = find(f.defs, "retry")
+    assert d.kind is DefKind.Fn
+    assert d.needs == ["std.sys.Clock"]
+    assert d.ns == "schedule"
+    assert d.is_pub
+    assert d.line == 3
+}
+
+test "decls: a method keeps its type prefix and a bare name has no namespace" {
+    let f = extract("namespace a.b\n\nfn CronSchedule.next_after_utc(s: CronSchedule, epoch_ns: i64) -> Option<i64> { .None }\n\nfn two() -> u64 { 2 }\n")?
+    let m = find(f.defs, "CronSchedule.next_after_utc")
+    assert m.ns == "a.b" && !m.is_pub
+    let t = find(f.defs, "two")
+    assert t.needs == []
+}
+
+test "decls: a layer records the service it implements and its own needs" {
+    let src = "namespace crypto.awslc\n\npub layer Live: crypto.Crypto needs { Sys } {\n    fn get() -> u64 { 1 }\n}\n\npub layer Plain: Crypto {\n    fn get() -> u64 { 2 }\n}\n"
+    let f = extract(src)?
+    let live = find(f.defs, "Live")
+    assert live.kind is DefKind.Layer
+    assert live.target == "crypto.Crypto"
+    assert live.needs == ["Sys"]
+    let plain = find(f.defs, "Plain")
+    assert plain.target == "Crypto" && plain.needs == []
+}
+
+test "decls: a composite layer lists its members and has no body" {
+    let f = extract("pub layer Quiet = { std.sys.Clock.Fixed, Greeter.Plain }\n\nfn after() {}\n")?
+    let q = find(f.defs, "Quiet")
+    assert q.kind is DefKind.Layer
+    assert q.composite == ["std.sys.Clock.Fixed", "Greeter.Plain"]
+    assert q.needs == []
+    let a = find(f.defs, "after")
+    assert a.kind is DefKind.Fn
+}
+
+test "decls: a service and an extern service with its C symbols" {
+    let src = "namespace quic\n\npub service Fetcher { fn get() -> u64 }\n\npub shareable extern service Native {\n    /// Makes a handle.\n    fn new(x: u64) -> u64 = \"blood_x_new\"\n    fn free(h: u64) = \"blood_x_free\"\n}\n"
+    let f = extract(src)?
+    let s = find(f.defs, "Fetcher")
+    assert s.kind is DefKind.Service
+    let n = find(f.defs, "Native")
+    assert n.kind is DefKind.ExternService
+    assert n.symbols == ["blood_x_new", "blood_x_free"]
+    assert n.attrs == ["shareable"]
+}
+
+test "decls: native entry point attributes are kept on the right definition" {
+    let src = "@derive(Copy)\npub struct Handle { raw: u64 }\n\n@export(\"f\")\npub fn f(s: [u8], mut e: [u8]) -> i32 { 1 }\n\n@indirect\nfn op(fp: u64, p: u64) -> u64 { fp }\n\n@c_fn\nfn cb(x: i32) -> i32 { x }\n\nfn plain() {}\n"
+    let f = extract(src)?
+    let e = find(f.defs, "f")
+    assert e.attrs == ["export"]
+    let i = find(f.defs, "op")
+    assert i.attrs == ["indirect"]
+    let c = find(f.defs, "cb")
+    assert c.attrs == ["c_fn"]
+    let p = find(f.defs, "plain")
+    assert p.attrs == []
+}
+
+test "decls: an impl operation can carry a needs row" {
+    let f = extract("impl std.Eq for Foo {\n    fn run() -> u64 needs { std.sys.Fs } { 1 }\n}\n")?
+    let d = find(f.defs, "run")
+    assert d.kind is DefKind.ImplOp
+    assert d.needs == ["std.sys.Fs"]
+}
+
+test "decls: needs inside comments, strings and nested closures never become a row" {
+    let src = "namespace x\n\n// needs { std.sys.Net }\n/// needs { std.sys.Net }\nfn a() needs { std.sys.Fs } {\n    let s = \"needs { std.sys.Net }\"\n    let t = \"$${if ok { \"needs { std.sys.Env }\" } else { \"\" }}\"\n    let u = r\"needs { std.sys.Process }\"\n    let v = b\"needs { std.os.Libc }\"\n    let w = \"\"\"\nneeds { std.sys.Clock }\n\"\"\"\n    let f = () { std.sys.Fs.read_text(\"needs { std.sys.Db }\")? }\n}\n"
+    let f = extract(src)?
+    assert f.defs.len() == 1
+    assert f.defs[0].needs == ["std.sys.Fs"]
+}
+
+test "decls: call sites are collected from bodies, including nested blocks" {
+    let src = "fn outer() {\n    helper()\n    let text = std.sys.Fs.read_text(\"x\")?\n    let n = pkg.other.fn(1)\n    if (cond()) {\n        inner()\n    }\n    let v = xs.map { x => x + 1 }\n    run_with() { std.sys.Clock.now() }\n}\n"
+    let f = extract(src)?
+    let d = find(f.defs, "outer")
+    let got: Vec<str> = []
+    for c in move d.calls { got.push(c.name) }
+    assert got == ["helper", "std.sys.Fs.read_text", "pkg.other.fn", "cond", "inner", "run_with", "std.sys.Clock.now"]
+}
+
+test "decls: a main that provides host layers is a program root" {
+    let src = "pub fn main() -> u8 {\n    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {\n        go()\n    }\n    0\n}\n\nfn go() {}\n"
+    let f = extract(src)?
+    assert f.has_main
+    let m = find(f.defs, "main")
+    assert m.provides == [["std.sys.SystemFs", "std.tasks.Tasks", "std.tasks.PoolTasks"]]
+    assert !extract("fn helper() {}\n")?.has_main
+}
+
+test "decls: the cap-free timer, libc and unsafe uses are located" {
+    let src = "fn a() {\n    let t = std.perf.now_ns()\n    let p = std.os.Libc.getpid()\n    let r = std.Unsafe.read(q)\n    let s = std.perf.heap_allocs()\n}\n"
+    let f = extract(src)?
+    assert f.timer_lines == [2]
+    assert f.libc_lines == [3]
+    assert f.unsafe_lines == [4]
+}
+
+test "decls: namespace changes mid-file and contracts do not hide the body" {
+    let src = "namespace a\nfn one() -> u64 requires x > 0 ensures { r => r > 0 } needs { std.sys.Clock } { 1 }\n\nnamespace b.c\nfn two(x: u64) -> u64 requires x > 0 { x }\nfn three() -> u64 ensures { r => r > 0 } { 3 }\n"
+    let f = extract(src)?
+    let one = find(f.defs, "one")
+    assert one.ns == "a" && one.needs == ["std.sys.Clock"]
+    let two = find(f.defs, "two")
+    assert two.ns == "b.c" && two.needs == []
+    let three = find(f.defs, "three")
+    assert three.ns == "b.c"
+}
+
+test "decls: consts with braces, traits and tests are skipped whole" {
+    let src = "const TABLE: Foo = Foo { n: 1, m: Bar { k: 2 } }\n\npub trait Shape { fn area() -> u64 { 0 } }\n\ntest \"nothing\" (seed: u64) { assert true }\n\nfn real() needs { std.sys.Env } { 1 }\n\ntype Alias = u64\n\nfn last() {}\n"
+    let f = extract(src)?
+    assert names(f.defs) == ["real", "last"]
+}
+
+test "decls: a lexer error is reported with the line of the construct" {
+    let e = try { let _ = extract("fn f() {\n    let s = \"open\n}\n")?; Option<bloodaudit.lex.LexError>.None } catch { e => .Some(e) }
+    let .Some(err) = e else { assert false; return }
+    assert err.line == 2
+    assert err.what.contains("unterminated")
+}

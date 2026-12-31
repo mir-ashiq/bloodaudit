@@ -1,0 +1,187 @@
+namespace bloodaudit.graph
+
+priv const H1: str = "blake3:0000000000000000000000000000000000000000000000000000000000000001"
+priv const H2: str = "blake3:0000000000000000000000000000000000000000000000000000000000000002"
+
+/// Write `text` to `path`, making parent directories; fails the test on an I/O error.
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(parent) = std.path.parent_view(path) else { std.sys.write_text(path, text)?; return }
+    std.sys.Fs.make_dir_all(parent.to_owned())?
+    std.sys.write_text(path, text)?
+}
+
+priv fn kind_of(p: Project, name: str) -> str {
+    let .Some(n) = p.find(name) else { return "missing" }
+    match n.kind {
+        NodeKind.Root => "root", NodeKind.Member => "member", NodeKind.Direct => "direct", NodeKind.Transitive => "transitive", NodeKind.TestOnly => "test_only"
+    }
+}
+
+priv fn node(p: Project, name: str) -> Node {
+    let .Some(n) = p.find(name) else { assert false; return p.nodes[0].clone() }
+    n
+}
+
+test "graph: a fetched dependency is granted what the lock says and found in the cache" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        let cache = t.join("cache")?
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", version: \"0.1.0\", deps: [Dep { name: \"schedule\", source: .Blood, caps: [.Clock] }] }")?
+        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [LockedDep { name: \"schedule\", url: \"https://github.com/anomalyco/blood.git\", version: \"0.1.0\", ref: \"refs/tags/v0.0.28\", commit: \"c3b7430d145ebedb7248e0b92a86780d14c8c211\", hash: \"${H1}\", path: \"pkg/schedule\", caps: [.Clock] }] }")?
+        let pkg = std.path.join(cache.clone(), "0000000000000000000000000000000000000000000000000000000000000001")
+        put(std.path.join(pkg.clone(), "package.blood"), "Package { name: \"schedule\", version: \"0.1.0\", src: \".\", caps: [.Clock] }")?
+        put(std.path.join(pkg.clone(), "run.blood"), "namespace schedule\n\npub fn retry() -> u64 needs { std.sys.Clock } { 1 }\n")?
+        let p = load(root.clone(), cache.clone())?
+        assert p.nodes.len() == 2
+        assert p.toolchain == "" && p.lock is .Some(_) && p.workspace is .None
+        let n = node(p, "schedule")
+        assert kind_of(p, "schedule") == "direct"
+        assert n.source.kind == "blood" && n.source.hash == H1 && n.source.path == "pkg/schedule" && n.source.rev == "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+        assert bloodaudit.caps.words(n.granted.caps) == ["Clock"]
+        assert !n.granted.unlimited && !n.granted.allow_ffi && !n.granted.unlocked
+        assert n.problems == [] && n.manifest is .Some(_)
+        let .Some(dir) = n.src_dir else { assert false; return }
+        assert dir == pkg
+        assert n.via == [["app", "schedule"]]
+    }
+}
+test "graph: a transitive dependency is reached through its parent and approved by a grant" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        let cache = t.join("cache")?
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"http\", source: .Blood, caps: [.Net] }], grants: [Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }] }")?
+        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [\n  LockedDep { name: \"http\", version: \"0.2.0\", hash: \"${H1}\", path: \"pkg/http\", rev: \"aaaa\", deps: [\"tls.io\"], caps: [.Net] }\n  LockedDep { name: \"tls.io\", version: \"0.1.0\", hash: \"${H2}\", path: \"pkg/tls/io\", rev: \"bbbb\", deps: [], caps: [.Fs, .Net], allow_ffi: true, allow_callbacks: [\"on_handshake\"] }\n] }")?
+        put(std.path.join(std.path.join(cache.clone(), "0000000000000000000000000000000000000000000000000000000000000001"), "package.blood"), "Package { name: \"http\", version: \"0.2.0\", deps: [Dep { name: \"tls.io\", source: .Blood }] }")?
+        let p = load(root.clone(), cache.clone())?
+        assert p.nodes.len() == 3
+        assert kind_of(p, "http") == "direct" && kind_of(p, "tls.io") == "transitive"
+        let tls = node(p, "tls.io")
+        assert tls.via == [["app", "http", "tls.io"]]
+        assert bloodaudit.caps.words(tls.granted.caps) == ["Fs", "Net"]
+        assert tls.granted.allow_ffi && tls.granted.allow_callbacks == ["on_handshake"]
+        assert tls.granted.grant_via == ["http", "tls.io"]
+        // tls.io's sources are not in the cache: granted is still known, declared will be unknown.
+        assert tls.problems.len() == 1 && tls.problems[0].contains("not in the package cache")
+        assert tls.granted.unlocked == false
+    }
+}
+test "graph: a test dependency is test-only and never widens into the ordinary graph" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", test_deps: [Dep { name: \"verify\", source: .Blood, caps: [.Stdio] }] }")?
+        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [LockedDep { name: \"verify\", version: \"1.0.0\", hash: \"${H1}\", rev: \"r\", test_only: true, caps: [.Stdio] }] }")?
+        let p = load(root.clone(), t.join("none")?)?
+        assert kind_of(p, "verify") == "test_only"
+        assert node(p, "verify").via == [["app", "verify"]]
+    }
+}
+test "graph: workspace members are local, and unlimited unless they declare caps" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("ws")?
+        put(std.path.join(root.clone(), "workspace.blood"), "Workspace { members: [\"app\", \"libs/*\", \"deep/**\"], toolchain: \"0.0.28\" }")?
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"ws\" }")?
+        put(std.path.join(std.path.join(root.clone(), "app"), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"pure\" }, Dep { name: \"capped\", caps: [.Fs] }, Dep { name: \"native\", allow_ffi: true }, Dep { name: \"deep.leaf\" }, Dep { name: \"ghost\" }] }")?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "libs/pure"))?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "libs/capped"))?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "libs/native"))?
+        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "deep/a/b/leaf"))?
+        std.sys.write_text(std.path.join(root.clone(), "libs/pure/package.blood"), "Package { name: \"pure\" }")?
+        std.sys.write_text(std.path.join(root.clone(), "libs/capped/package.blood"), "Package { name: \"capped\", caps: [.Fs, .Net] }")?
+        std.sys.write_text(std.path.join(root.clone(), "libs/native/package.blood"), "Package { name: \"native\", ffi: Ffi { symbols: [\"getpid\"] } }")?
+        std.sys.write_text(std.path.join(root.clone(), "deep/a/b/leaf/package.blood"), "Package { name: \"deep.leaf\" }")?
+        let p = load(root.clone(), t.join("none")?)?
+        assert p.toolchain == "0.0.28" && p.workspace is .Some(_)
+        let pure = node(p, "pure")
+        // Members that `app` also depends on are members first: local, and unlimited without caps.
+    assert pure.local && pure.granted.unlimited && kind_of(p, "pure") == "member"
+        let capped = node(p, "capped")
+        // A member is the user's own package: its ceiling is its manifest's caps. The
+        // narrower `caps` on one edge from `app` limits that use, not the package.
+        assert !capped.granted.unlimited && bloodaudit.caps.words(capped.granted.caps) == ["Fs", "Net"]
+        let native = node(p, "native")
+        assert native.granted.allow_ffi && native.granted.unlimited
+        assert kind_of(p, "deep.leaf") == "member"
+    assert kind_of(p, "ghost") == "direct"
+        let ghost = node(p, "ghost")
+        assert ghost.problems.len() == 1 && ghost.problems[0].contains("no member")
+    }
+}
+test "graph: a path dependency inside the project is local; one outside is refused" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"near\", source: .Path { path: \"near\" } }] }")?
+        put(std.path.join(std.path.join(root.clone(), "near"), "package.blood"), "Package { name: \"near\", version: \"2.0.0\" }")?
+        let p = load(root.clone(), t.join("none")?)?
+        let near = node(p, "near")
+        assert near.local && near.version == "2.0.0" && near.source.kind == "path" && near.source.path == "near"
+        // The manifest reader refuses a path that leaves the project before any graph exists.
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"../far\" } }] }")?
+        let none = t.join("none")?
+        let e = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        let .Some(err) = e else { assert false; return }
+        assert err.what.contains("leaves the project")
+    }
+}
+
+test "graph: a declared dependency without a lock entry is unlocked, never granted" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"ghost\", source: .Blood, caps: [.Net] }] }")?
+        let p = load(root.clone(), t.join("none")?)?
+        let g = node(p, "ghost")
+        assert g.granted.unlocked && g.problems.len() == 1 && g.problems[0].contains("no package.lock")
+        assert p.lock is .None
+    }
+}
+test "graph: malformed data files name the file and the problem" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("app")?
+        std.sys.Fs.make_dir_all(root.clone())?
+        let none = t.join("none")?
+        let e1 = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        let .Some(missing) = e1 else { assert false; return }
+        assert missing.file.ends_with("package.blood") && missing.what.contains("missing")
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"x\", source: .Blood, caps: [.Rocket] }] }")?
+        let e2 = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        let .Some(bad) = e2 else { assert false; return }
+        assert bad.what.contains("unknown capability")
+        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"x\", source: .Blood }] }")?
+        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [LockedDep { name: \"x\" }] }")?
+        let e3 = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        let .Some(lockerr) = e3 else { assert false; return }
+        assert lockerr.file.ends_with("package.lock")
+    }
+}
+test "graph: member patterns and the cache path" {
+    provide { std.sys.Host } {
+        let t = std.test.TempDir.with_prefix("ba-graph")?
+        defer std.test.TempDir.close_quiet(move t)
+        let root = t.join("ws")?
+        put(std.path.join(std.path.join(root.clone(), "one"), "package.blood"), "Package { name: \"one\" }")?
+        put(std.path.join(std.path.join(root.clone(), "group"), "a/package.blood"), "Package { name: \"a\" }")?
+        put(std.path.join(std.path.join(root.clone(), "group"), "b/package.blood"), "Package { name: \"b\" }")?
+        put(std.path.join(std.path.join(root.clone(), "group"), "b/c/package.blood"), "Package { name: \"c\" }")?
+        assert member_dirs(root.clone(), "one") == ["one"]
+        assert member_dirs(root.clone(), "group/*") == ["group/a", "group/b"]
+        assert member_dirs(root.clone(), "group/**") == ["group/a", "group/b", "group/b/c"]
+        assert member_dirs(root.clone(), "missing") == []
+        assert cache_dir("/base", "blake3:abcd") == "/base/abcd"
+        assert cache_dir("/base", "abcd") == "/base/abcd"
+        let chains = sort_chains([["app", "z"], ["app", "a", "b"], ["app", "a"]])
+        assert chains == [["app", "a"], ["app", "a", "b"], ["app", "z"]]
+    }
+}

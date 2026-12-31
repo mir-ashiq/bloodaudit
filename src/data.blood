@@ -1,0 +1,283 @@
+/// Reader for the data-expression files Blood uses as manifests: `package.blood`,
+/// `workspace.blood` and `package.lock`. It follows the compiler's own rules where they
+/// matter for safety: a field a tag does not know is refused rather than dropped, a
+/// duplicate field is refused, and an interpolated string is refused. A reader that
+/// quietly skipped a field could hide a capability, so every doubt is an error.
+namespace bloodaudit.data
+
+/// One value in a data-expression file.
+@derive(Eq, Show)
+pub enum Data {
+    Str { value: str }
+    /// A number, kept as its exact text; no manifest number needs arithmetic.
+    Num { value: str }
+    Bool { value: bool }
+    /// A leading-dot word such as `.Blood` or `.Fs`, stored without the dot.
+    Word { value: str }
+    List { items: Vec<Data> }
+    Tag { name: str, fields: Vec<DataField> }
+}
+
+@derive(Eq, Show)
+pub struct DataField { pub name: str, pub value: Data }
+
+/// Why a data-expression file could not be read. `at` is a 0-based byte offset and
+/// `line` a 1-based line number.
+pub struct DataError { pub at: u64, pub line: u64, pub what: str }
+
+/// Read position inside one source text.
+pub struct Reader { src: str, i: u64 = 0 }
+
+pub fn Reader.new(move src: str) -> Reader { Reader { src } }
+
+/// Whether `b` may appear in an identifier: ASCII letters, digits and `_`.
+pub fn is_ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (b >= '0' && b <= '9')
+}
+
+/// Whether `b` may start an identifier: a letter or `_`.
+pub fn is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+pub fn Reader.peek(r: Reader) -> u8 { if r.i < r.src.len() { r.src.byte(r.i) } else { 0u8 } }
+
+pub fn Reader.peek_at(r: Reader, k: u64) -> u8 { if r.i + k < r.src.len() { r.src.byte(r.i + k) } else { 0u8 } }
+
+pub fn Reader.at_end(r: Reader) -> bool { r.i >= r.src.len() }
+
+/// The 1-based line number of byte offset `at`.
+pub fn line_of(src: str, at: u64) -> u64 {
+    let n: u64 = 1
+    let end = if at < src.len() { at } else { src.len() }
+    for i in 0..end {
+        if src.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+/// The error for the cursor position. Use it as `fail r.err("..")` where a value of
+/// another type is expected, since `fail` alone has no type.
+pub fn Reader.err(r: Reader, what: str) -> DataError {
+    DataError { at: r.i, line: line_of(r.src, r.i), what: what.clone() }
+}
+
+pub fn Reader.fail(r: Reader, what: str) -> () fails { DataError } {
+    fail r.err(what)
+}
+
+/// Skip blanks, newlines and `//` comments. Blood has no block comments.
+pub fn Reader.skip_ws(mut r: Reader) {
+    while r.i < r.src.len() {
+        let b = r.src.byte(r.i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { r.i += 1 }
+        else if b == '/' && r.i + 1 < r.src.len() && r.src.byte(r.i + 1) == '/' {
+            while r.i < r.src.len() && r.src.byte(r.i) != '\n' { r.i += 1 }
+        } else { return }
+    }
+}
+
+/// Read an identifier at the cursor.
+pub fn Reader.ident(mut r: Reader) -> str fails { DataError } {
+    let start = r.i
+    while r.i < r.src.len() && is_ident_byte(r.src.byte(r.i)) { r.i += 1 }
+    if r.i == start { r.fail("expected a name")? }
+    r.src[start..r.i].clone()
+}
+
+/// Consume `c`, or fail with `what`.
+pub fn Reader.expect(mut r: Reader, c: u8, what: str) -> () fails { DataError } {
+    if r.i < r.src.len() && r.src.byte(r.i) == c { r.i += 1 }
+    else { r.fail(what)? }
+}
+
+/// One string literal: no interpolation, and only the escapes listed here. An escape
+/// this reader does not know is an error, never a silently different value.
+pub fn Reader.string(mut r: Reader) -> str fails { DataError } {
+    r.expect('"', "expected a quoted string")?
+    let start = r.i
+    let out: str = ""
+    let plain = start
+    while true {
+        if r.i >= r.src.len() { r.fail("unterminated string")? }
+        let b = r.src.byte(r.i)
+        if b == '"' {
+            if plain < r.i { out.push(r.src[plain..r.i]) }
+            r.i += 1
+            return out
+        }
+        if b == '\\' {
+            if plain < r.i { out.push(r.src[plain..r.i]) }
+            r.i += 1
+            if r.i >= r.src.len() { r.fail("unterminated escape")? }
+            let e = r.src.byte(r.i)
+            if e == 'n' { out.push("\n") }
+            else if e == 't' { out.push("\t") }
+            else if e == 'r' { out.push("\r") }
+            else if e == '0' { out.push("\0") }
+            else if e == '\\' { out.push("\\") }
+            else if e == '"' { out.push("\"") }
+            else { r.fail("unsupported escape in a data string")? }
+            r.i += 1
+            plain = r.i
+        } else if b == '$' {
+            r.fail("an interpolated string is not allowed in a data file")?
+        } else if b < 0x20 {
+            r.fail("a control character inside a string")?
+        } else { r.i += 1 }
+    }
+    out
+}
+
+/// The fields of `Tag { .. }` up to and including its closing brace. The cursor sits on
+/// the opening brace. A name that appears twice is refused.
+pub fn Reader.fields(mut r: Reader) -> Vec<DataField> fails { DataError } {
+    r.expect('{', "expected '{'")?
+    let out: Vec<DataField> = []
+    while true {
+        r.skip_ws()
+        if r.peek() == '}' { r.i += 1; return out }
+        let name = r.ident()?
+        for f in out {
+            if f.name == name { r.fail("the field '${name}' appears twice")? }
+        }
+        r.skip_ws()
+        r.expect(':', "expected ':' after the field name '${name}'")?
+        let value = r.value()?
+        out.push(DataField { name: name.clone(), value })
+        // Fields are separated by a comma or only by a newline: both `package.blood`
+        // styles are in use, so a missing comma is not an error.
+        r.skip_ws()
+        if r.peek() == ',' { r.i += 1 }
+        else if r.peek() == '}' { r.i += 1; return out }
+    }
+    out
+}
+
+/// One value: a string, a number, `true` or `false`, a `.Word`, a `[..]` list, or a
+/// `Tag { .. }` with named fields.
+pub fn Reader.value(mut r: Reader) -> Data fails { DataError } {
+    r.skip_ws()
+    if r.at_end() { r.fail("expected a value")? }
+    let b = r.peek()
+    if b == '"' { Data.Str { value: r.string()? } }
+    else if b == '[' {
+        r.i += 1
+        let items: Vec<Data> = []
+        while true {
+            r.skip_ws()
+            if r.peek() == ']' { r.i += 1; return Data.List { items } }
+            items.push(r.value()?)
+            // Like fields, list items are separated by a comma or only by a newline.
+            r.skip_ws()
+            if r.peek() == ',' { r.i += 1 }
+            else if r.peek() == ']' { r.i += 1; return Data.List { items } }
+        }
+        Data.List { items }
+    } else if b == '.' {
+        // `.Blood` is a bare word; `.Git { url, tag }` and `.Path { path }` are dotted
+        // tags with fields, the manifest's enum-with-payload spelling.
+        r.i += 1
+        let name = r.ident()?
+        r.skip_ws()
+        if r.peek() == '{' { Data.Tag { name, fields: r.fields()? } }
+        else { Data.Word { value: name } }
+    } else if is_ident_start(b) {
+        let start = r.i
+        let name = r.ident()?
+        r.skip_ws()
+        if r.peek() == '{' {
+            let fields = r.fields()?
+            Data.Tag { name: r.src[start..start + name.len()].clone(), fields }
+        } else if name == "true" { Data.Bool { value: true } }
+        else if name == "false" { Data.Bool { value: false } }
+        else { fail r.err("expected '{' after '${name}'") }
+    } else if (b >= '0' && b <= '9') || b == '-' {
+        let start = r.i
+        r.i += 1
+        while r.i < r.src.len() && (is_ident_byte(r.src.byte(r.i)) || r.src.byte(r.i) == '.') { r.i += 1 }
+        Data.Num { value: r.src[start..r.i].clone() }
+    } else { fail r.err("expected a value") }
+}
+
+/// Parse a whole file. Trailing text after the first value is an error.
+pub fn parse(move src: str) -> Data fails { DataError } {
+    let r = Reader.new(src)
+    let v = r.value()?
+    r.skip_ws()
+    if !r.at_end() { r.fail("unexpected text after the value")? }
+    v
+}
+
+/// `d` as a tag named `want`, refusing a field outside `allow`.
+pub fn Data.tag(move d: Data, want: str, allow: Vec<str>) -> Vec<DataField> fails { DataError } {
+    match d {
+        Data.Tag { name, fields } => {
+            if name != want { fail DataError { at: 0, line: 0, what: "expected '${want}', found '${name}'" } }
+            for f in fields {
+                if !allow.contains(f.name) { fail DataError { at: 0, line: 0, what: "'${name}' has no field '${f.name}'" } }
+            }
+            fields
+        }
+        _ => fail DataError { at: 0, line: 0, what: "expected '${want} { .. }'" }
+    }
+}
+
+pub fn Data.is_tag(d: Data, name: str) -> bool { d is Data.Tag { name: n } && n == name }
+
+/// The value of field `name`, or `.None`.
+pub fn DataField.find(fields: Vec<DataField>, name: str) -> Option<Data> {
+    for f in fields {
+        if f.name == name { return .Some(f.value.clone()) }
+    }
+    .None
+}
+
+/// `fields[name]` as text. A missing field fails.
+pub fn DataField.text(fields: Vec<DataField>, name: str) -> str fails { DataError } {
+    let .Some(v) = DataField.find(fields, name) else { fail DataError { at: 0, line: 0, what: "missing field '${name}'" } }
+    match v {
+        Data.Str { value } => value
+        Data.Num { value } => value
+        Data.Word { value } => value
+        _ => fail DataError { at: 0, line: 0, what: "field '${name}' must be a string" }
+    }
+}
+
+/// `fields[name]` as text, or `fallback` when the field is absent.
+pub fn DataField.text_or(fields: Vec<DataField>, name: str, fallback: str) -> str fails { DataError } {
+    match DataField.find(fields, name) {
+        .Some(_) => DataField.text(fields, name)?,
+        .None => fallback
+    }
+}
+
+/// `fields[name]` as a flag; absent means `false`.
+pub fn DataField.flag(fields: Vec<DataField>, name: str) -> bool fails { DataError } {
+    match DataField.find(fields, name) {
+        .None => false
+        .Some(Data.Bool { value }) => value
+        .Some(_) => fail DataError { at: 0, line: 0, what: "field '${name}' must be true or false" }
+    }
+}
+
+/// `fields[name]` as a list; absent means empty.
+pub fn DataField.list(fields: Vec<DataField>, name: str) -> Vec<Data> fails { DataError } {
+    match DataField.find(fields, name) {
+        .None => []
+        .Some(Data.List { items }) => items
+        .Some(_) => fail DataError { at: 0, line: 0, what: "field '${name}' must be a list" }
+    }
+}
+
+/// `fields[name]` as a list of strings; absent means empty.
+pub fn DataField.strs(fields: Vec<DataField>, name: str) -> Vec<str> fails { DataError } {
+    let out: Vec<str> = []
+    for v in move DataField.list(fields, name)? {
+        match v {
+            Data.Str { value } => out.push(value),
+            _ => fail DataError { at: 0, line: 0, what: "field '${name}' must hold strings" }
+        }
+    }
+    out
+}

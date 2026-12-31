@@ -1,0 +1,341 @@
+/// Readers for `package.blood`, `workspace.blood` and `package.lock`, built on the
+/// data-expression reader. Field names and allowed values follow the compiler's own
+/// manifest reader (`compiler/drive_core/workspace/manifest/parse.blood` and
+/// `workspace/lock.blood`). Where a field could carry authority, a field this reader
+/// does not know is an error: skipping it could hide a capability. Inside an `ffi`
+/// link block, which cannot change a package's status once it is native, unknown
+/// fields are tolerated so that a new compiler field does not make every package
+/// unreadable.
+namespace bloodaudit.manifest
+
+/// How a dependency's sources are named.
+pub enum DepSource {
+    /// `.Blood`: the compiler's own release.
+    Blood
+    Git { url: str, tag: str, branch: str, rev: str, path: str, version: str, hash: str }
+    Path { path: str }
+    /// No `source`: a workspace member found by name.
+    Workspace
+}
+
+/// Whether the source names a package outside the project: fetched, and so limited to
+/// its grants.
+pub fn DepSource.is_external(s: DepSource) -> bool {
+    match s { DepSource.Blood => true, DepSource.Git { .. } => true, DepSource.Path { .. } => false, DepSource.Workspace => false }
+}
+
+pub fn DepSource.kind_word(s: DepSource) -> str {
+    match s { DepSource.Blood => "blood", DepSource.Git { .. } => "git", DepSource.Path { .. } => "path", DepSource.Workspace => "workspace" }
+}
+
+pub struct DepSpec { pub name: str, pub source: DepSource, pub caps: Vec<bloodaudit.caps.Cap>, pub allow_ffi: bool, pub allow_callbacks: Vec<str> }
+
+pub enum GrantSource { Blood, Git { url: str, path: str } }
+
+pub struct Grant { pub via: Vec<str>, pub source: GrantSource, pub caps: Vec<bloodaudit.caps.Cap>, pub allow_ffi: bool, pub allow_callbacks: Vec<str> }
+
+/// One prebuilt native archive the build downloads and links.
+pub struct Archive { pub target: str, pub url: str, pub sha256: str }
+
+/// An `ffi: Ffi { .. }` block. Its presence makes a package native.
+pub struct Ffi {
+    pub symbols: Vec<str>,
+    pub c_sources: Vec<str>,
+    pub libs: Vec<str>,
+    pub archives: Vec<Archive>,
+    /// The names of the link blocks present: `common`, `linux`, `macos`, `windows`.
+    pub links: Vec<str>,
+}
+
+pub struct PackageManifest {
+    pub name: str,
+    pub version: str,
+    pub entry: str,
+    pub src: str,
+    pub deps: Vec<DepSpec>,
+    pub test_deps: Vec<DepSpec>,
+    pub grants: Vec<Grant>,
+    /// `.None` when `caps` is omitted: everything locally, nothing when fetched.
+    pub caps: Option<Vec<bloodaudit.caps.Cap>>,
+    pub test_caps: Vec<bloodaudit.caps.Cap>,
+    pub ffi: Option<Ffi>,
+    pub toolchain: str,
+}
+
+pub struct Workspace { pub members: Vec<str>, pub grants: Vec<Grant>, pub toolchain: str }
+
+/// One resolved external dependency, as `package.lock` holds it.
+pub struct LockedDep {
+    pub name: str,
+    pub url: str,
+    pub version: str,
+    pub git_ref: str,
+    pub rev: str,
+    pub commit: str,
+    pub hash: str,
+    pub path: str,
+    pub deps: Vec<str>,
+    pub test_only: bool,
+    pub caps: Vec<bloodaudit.caps.Cap>,
+    pub allow_ffi: bool,
+    pub allow_callbacks: Vec<str>,
+}
+
+pub struct PackageLock { pub schema_version: u64, pub root_digest: str, pub deps: Vec<LockedDep> }
+
+/// A read error naming the file and the problem.
+pub struct ManifestError { pub file: str, pub line: u64, pub what: str }
+
+/// A problem at line 0 of `file`: a value error rather than a syntax error. Use `bad`
+/// as a statement and `fail err(..)` where a value of another type is expected.
+priv fn err(file: str, what: str) -> ManifestError {
+    ManifestError { file: file.clone(), line: 0, what: what.clone() }
+}
+
+priv fn bad(file: str, what: str) -> () fails { ManifestError } {
+    fail err(file, what)
+}
+
+/// The manifest error for a data-expression error in `file`.
+priv fn to_err(file: str, e: bloodaudit.data.DataError) -> ManifestError {
+    ManifestError { file: file.clone(), line: e.line, what: e.what.clone() }
+}
+
+priv fn parse_data(file: str, move text: str) -> bloodaudit.data.Data fails { ManifestError } {
+    try { bloodaudit.data.parse(text)? } catch { e => fail to_err(file, e) }
+}
+
+priv fn tag_of(file: str, d: bloodaudit.data.Data, want: str, allow: Vec<str>) -> Vec<bloodaudit.data.DataField> fails { ManifestError } {
+    try { bloodaudit.data.Data.tag(d.clone(), want, allow)? } catch { e => fail to_err(file, e) }
+}
+
+priv fn text_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> str fails { ManifestError } {
+    try { bloodaudit.data.DataField.text(fields, name)? } catch { e => fail to_err(file, e) }
+}
+
+priv fn text_or_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str, fallback: str) -> str fails { ManifestError } {
+    try { bloodaudit.data.DataField.text_or(fields, name, fallback)? } catch { e => fail to_err(file, e) }
+}
+
+priv fn flag_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> bool fails { ManifestError } {
+    try { bloodaudit.data.DataField.flag(fields, name)? } catch { e => fail to_err(file, e) }
+}
+
+priv fn strs_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> Vec<str> fails { ManifestError } {
+    try { bloodaudit.data.DataField.strs(fields, name)? } catch { e => fail to_err(file, e) }
+}
+
+priv fn list_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> Vec<bloodaudit.data.Data> fails { ManifestError } {
+    try { bloodaudit.data.DataField.list(fields, name)? } catch { e => fail to_err(file, e) }
+}
+
+/// Package names: ASCII letters, digits, `_`, `-` and `.`, each segment starting with
+/// a letter or `_`, at most 128 bytes.
+pub fn name_ok(name: str) -> bool {
+    if name.len() == 0 || name.len() > 128 { return false }
+    let seg_start: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+        let digit = b >= '0' && b <= '9'
+        if b == '.' {
+            if i == seg_start || i == name.len() - 1 { return false }
+            seg_start = i + 1
+        } else if !(letter || digit || b == '-') { return false }
+        else if i == seg_start && (digit || b == '-') { return false }
+    }
+    true
+}
+
+/// A path that stays inside its base: relative, no empty, `.` or `..` segment, no
+/// backslash and no drive prefix.
+pub fn path_confined(p: str) -> bool {
+    if p == "" || p.starts_with("/") || p.contains("\\") { return false }
+    if p.len() >= 2 && p.byte(1) == ':' { return false }
+    for seg in p.split("/") {
+        if seg == "" || seg == "." || seg == ".." { return false }
+        for i in 0..seg.len() {
+            if seg.byte(i) < 0x20 { return false }
+        }
+    }
+    true
+}
+
+/// The capabilities in a `caps` field, as sorted words; absent means none.
+priv fn caps_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> Vec<bloodaudit.caps.Cap> fails { ManifestError } {
+    let out: Vec<bloodaudit.caps.Cap> = []
+    for v in move list_of(file, fields, name)? {
+        match v {
+            bloodaudit.data.Data.Word { value } => {
+                match bloodaudit.caps.parse(value) {
+                    .Some(c) => {
+                        if !out.contains(c) { out.push(c) }
+                    }
+                    .None => fail err(file, "'${name}' names an unknown capability '.${value}'")
+                }
+            }
+            _ => fail err(file, "'${name}' must be a list of capability words such as .Fs")
+        }
+    }
+    bloodaudit.caps.sorted(out)
+}
+
+priv fn dep_source(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> DepSource fails { ManifestError } {
+    let .Some(v) = bloodaudit.data.DataField.find(fields, "source") else { return DepSource.Workspace }
+    match v {
+        bloodaudit.data.Data.Word { value } => {
+            if value == "Blood" { DepSource.Blood }
+            else { fail err(file, "dependency '${name}' has an unknown source '.${value}'") }
+        }
+        bloodaudit.data.Data.Tag { name: tag, fields: sf } => {
+            if tag == "Git" {
+                let url = text_or_of(file, sf, "url", "")?
+                let rev = text_or_of(file, sf, "rev", "")?
+                let path = text_or_of(file, sf, "path", "")?
+                if url == "" && rev == "" { fail err(file, "dependency '${name}' has a Git source without a url or revision") }
+                if path != "" && !path_confined(path) { fail err(file, "dependency '${name}' has a path that leaves its repository") }
+                DepSource.Git { url, tag: text_or_of(file, sf, "tag", "")?, branch: text_or_of(file, sf, "branch", "")?, rev, path, version: text_or_of(file, sf, "version", "")?, hash: text_or_of(file, sf, "hash", "")? }
+            } else if tag == "Path" {
+                let path = text_of(file, sf, "path")?
+                if !path_confined(path) { fail err(file, "dependency '${name}' has a path that leaves the project") }
+                DepSource.Path { path }
+            } else { fail err(file, "dependency '${name}' has an unknown source '${tag}'") }
+        }
+        _ => fail err(file, "dependency '${name}' has a malformed source")
+    }
+}
+
+priv fn dep_spec(file: str, d: bloodaudit.data.Data) -> DepSpec fails { ManifestError } {
+    let fields = tag_of(file, d, "Dep", ["name", "source", "caps", "allow_ffi", "allow_callbacks", "version"])?
+    let name = text_of(file, fields, "name")?
+    if !name_ok(name) { fail err(file, "'${name}' is not a valid package name") }
+    DepSpec { name, source: dep_source(file, fields.clone(), name)?, caps: caps_of(file, fields.clone(), "caps")?, allow_ffi: flag_of(file, fields.clone(), "allow_ffi")?, allow_callbacks: strs_of(file, fields, "allow_callbacks")? }
+}
+
+priv fn grant(file: str, g: bloodaudit.data.Data) -> Grant fails { ManifestError } {
+    let fields = tag_of(file, g, "Grant", ["via", "source", "caps", "allow_ffi", "allow_callbacks"])?
+    let via = strs_of(file, fields.clone(), "via")?
+    if via.len() < 2 { fail err(file, "a grant's via needs a direct dependency and the approved package") }
+    for v in via {
+        if !name_ok(v) { fail err(file, "'${v}' is not a valid package name") }
+    }
+    let .Some(sv) = bloodaudit.data.DataField.find(fields, "source") else { fail err(file, "a grant needs a source") }
+    let source = match sv {
+        bloodaudit.data.Data.Word { value } => {
+            if value != "Blood" { fail err(file, "a grant source must be .Blood or .Git { .. }") }
+            GrantSource.Blood
+        }
+        bloodaudit.data.Data.Tag { name: tag, fields: sf } => {
+            if tag != "Git" { fail err(file, "a grant source must be .Blood or .Git { .. }") }
+            GrantSource.Git { url: text_or_of(file, sf, "url", "")?, path: text_or_of(file, sf, "path", "")? }
+        }
+        _ => fail err(file, "a grant source must be .Blood or .Git { .. }")
+    }
+    Grant { via, source, caps: caps_of(file, fields.clone(), "caps")?, allow_ffi: flag_of(file, fields.clone(), "allow_ffi")?, allow_callbacks: strs_of(file, fields, "allow_callbacks")? }
+}
+
+priv fn archives(file: str, move items: Vec<bloodaudit.data.Data>) -> Vec<Archive> fails { ManifestError } {
+    let out: Vec<Archive> = []
+    for a in items {
+        let f = tag_of(file, a, "Archive", ["target", "url", "sha256"])?
+        out.push(Archive { target: text_of(file, f, "target")?, url: text_of(file, f, "url")?, sha256: text_of(file, f, "sha256")? })
+    }
+    out
+}
+
+priv fn ffi_block(file: str, d: bloodaudit.data.Data) -> Ffi fails { ManifestError } {
+    let fields = tag_of(file, d, "Ffi", ["symbols", "common", "linux", "macos", "windows", "archives"])?
+    let f = Ffi { symbols: strs_of(file, fields.clone(), "symbols")?, c_sources: [], libs: [], archives: archives(file, list_of(file, fields.clone(), "archives")?)?, links: [] }
+    for link in ["common", "linux", "macos", "windows"] {
+        let .Some(bloodaudit.data.Data.Tag { fields: lf, .. }) = bloodaudit.data.DataField.find(fields, link) else { continue }
+        f.links.push(link.clone())
+        // Unknown fields inside a link block are tolerated: the package is native
+        // either way, and a new compiler field must not make it unreadable.
+        for v in move list_of(file, lf.clone(), "c_sources")? {
+            match v {
+                bloodaudit.data.Data.Str { value } => f.c_sources.push(value),
+                _ => fail err(file, "'c_sources' must hold strings")
+            }
+        }
+        for v in move list_of(file, lf, "libs")? {
+            match v {
+                bloodaudit.data.Data.Str { value } => f.libs.push(value),
+                _ => fail err(file, "'libs' must hold strings")
+            }
+        }
+    }
+    f
+}
+
+/// Read `package.blood` text.
+pub fn parse_package(file: str, move text: str) -> PackageManifest fails { ManifestError } {
+    let d = parse_data(file, move text)?
+    let fields = tag_of(file, d, "Package", ["name", "version", "entry", "src", "deps", "test_deps", "grants", "caps", "test_caps", "ffi", "toolchain", "trust", "batches", "unloaded", "windows"])?
+    let name = text_of(file, fields, "name")?
+    if !name_ok(name) { fail err(file, "'${name}' is not a valid package name") }
+    let deps: Vec<DepSpec> = []
+    for v in move list_of(file, fields.clone(), "deps")? { deps.push(dep_spec(file, v)?) }
+    let test_deps: Vec<DepSpec> = []
+    for v in move list_of(file, fields.clone(), "test_deps")? { test_deps.push(dep_spec(file, v)?) }
+    let grants: Vec<Grant> = []
+    for v in move list_of(file, fields.clone(), "grants")? { grants.push(grant(file, v)?) }
+    let caps = match bloodaudit.data.DataField.find(fields, "caps") {
+        .None => Option<Vec<bloodaudit.caps.Cap>>.None,
+        .Some(_) => Option<Vec<bloodaudit.caps.Cap>>.Some(caps_of(file, fields.clone(), "caps")?)
+    }
+    let ffi = match bloodaudit.data.DataField.find(fields.clone(), "ffi") {
+        .None => Option<Ffi>.None,
+        .Some(v) => Option<Ffi>.Some(ffi_block(file, v)?)
+    }
+    PackageManifest { name, version: text_or_of(file, fields.clone(), "version", "")?, entry: text_or_of(file, fields.clone(), "entry", "")?, src: text_or_of(file, fields.clone(), "src", ".")?, deps, test_deps, grants, caps, test_caps: caps_of(file, fields.clone(), "test_caps")?, ffi, toolchain: text_or_of(file, fields, "toolchain", "")? }
+}
+
+/// Read `workspace.blood` text.
+pub fn parse_workspace(file: str, move text: str) -> Workspace fails { ManifestError } {
+    let d = parse_data(file, move text)?
+    let fields = tag_of(file, d, "Workspace", ["members", "grants", "toolchain", "default"])?
+    let grants: Vec<Grant> = []
+    for v in move list_of(file, fields.clone(), "grants")? { grants.push(grant(file, v)?) }
+    Workspace { members: strs_of(file, fields.clone(), "members")?, grants, toolchain: text_or_of(file, fields, "toolchain", "")? }
+}
+
+/// Read `package.lock` text.
+pub fn parse_lock(file: str, move text: str) -> PackageLock fails { ManifestError } {
+    let d = parse_data(file, move text)?
+    let fields = tag_of(file, d, "Lock", ["schema_version", "root_digest", "deps"])?
+    let schema_version: u64 = match bloodaudit.data.DataField.find(fields, "schema_version") {
+        .None => 1,
+        .Some(bloodaudit.data.Data.Num { value }) => {
+            let n: u64 = 0
+            for i in 0..value.len() { n = n * 10 + (value.byte(i) - '0').to_u64() }
+            n
+        }
+        .Some(_) => fail err(file, "'schema_version' must be a number")
+    }
+    if schema_version != 1 { fail err(file, "the lock uses schema version ${schema_version}; bloodaudit reads version 1") }
+    let root_digest = text_or_of(file, fields.clone(), "root_digest", "")?
+    let deps: Vec<LockedDep> = []
+    for v in move list_of(file, fields, "deps")? {
+        let lf = tag_of(file, v, "LockedDep", ["name", "url", "version", "ref", "rev", "commit", "hash", "path", "deps", "test_only", "caps", "allow_ffi", "allow_callbacks"])?
+        let name = text_of(file, lf, "name")?
+        if !name_ok(name) { fail err(file, "'${name}' is not a valid package name") }
+        let path = text_or_of(file, lf.clone(), "path", "")?
+        if path != "" && !path_confined(path) { fail err(file, "locked dependency '${name}' has a path that leaves its repository") }
+        deps.push(LockedDep {
+            name,
+            url: text_or_of(file, lf.clone(), "url", "")?,
+            version: text_or_of(file, lf.clone(), "version", "")?,
+            git_ref: text_or_of(file, lf.clone(), "ref", "")?,
+            rev: text_or_of(file, lf.clone(), "rev", "")?,
+            commit: text_or_of(file, lf.clone(), "commit", "")?,
+            hash: text_of(file, lf.clone(), "hash")?,
+            path,
+            deps: strs_of(file, lf.clone(), "deps")?,
+            test_only: flag_of(file, lf.clone(), "test_only")?,
+            caps: caps_of(file, lf.clone(), "caps")?,
+            allow_ffi: flag_of(file, lf.clone(), "allow_ffi")?,
+            allow_callbacks: strs_of(file, lf, "allow_callbacks")?,
+        })
+    }
+    PackageLock { schema_version, root_digest, deps }
+}

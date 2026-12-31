@@ -1,0 +1,218 @@
+/// A lexer for Blood source text that produces the tokens the declaration extractor
+/// needs and skips everything else. Its one job that matters for safety is to never
+/// produce a token from inside a comment or a string, so that `needs { std.sys.Net }`
+/// written in a comment or a string literal is not mistaken for a declaration, and,
+/// the other way round, that a string is never ended early by a quote that is escaped
+/// or nested in `${..}` interpolation. Blood 0.0.28 has `//` comments only. Its string
+/// forms are `".."` with `$name` and `${expr}` interpolation, raw `r".."` and `r#".."#`,
+/// block `"""` strings that need a newline after the opener, byte `b".."` and C `c".."`
+/// literals without interpolation, and character literals `'..'`.
+namespace bloodaudit.lex
+
+/// One token: an identifier or keyword (`ident`), a single punctuation byte, or a whole
+/// string literal kept verbatim with its quotes so that nothing inside it is a token.
+pub struct Tok { pub text: str, pub line: u64, pub ident: bool }
+
+/// Whether `t` is a string literal token (its text starts with a quote, `r"`, `b"`, `c"`
+/// or `"""`).
+pub fn Tok.is_string(t: Tok) -> bool {
+    let x = t.text
+    !t.ident && (x.starts_with("\"") || x.starts_with("r\"") || x.starts_with("r#\"") || x.starts_with("b\"") || x.starts_with("c\""))
+}
+
+/// The contents of a plain string token, without its quotes. For the other forms the
+/// verbatim text between the quotes is returned.
+pub fn Tok.string_value(t: Tok) -> str {
+    let x = t.text
+    let start: u64 = if x.starts_with("r#\"") { x.find("\"") ?? 2 } else if x.starts_with("r\"") || x.starts_with("b\"") || x.starts_with("c\"") { 2 } else { 1 }
+    let end: u64 = if x.ends_with("\"#") { x.len() - 2 } else { x.len() - 1 }
+    if start >= end { "" } else { x[start..end].clone() }
+}
+
+/// Why a file could not be lexed. The file is then reported `unknown`.
+pub struct LexError { pub line: u64, pub what: str }
+
+priv struct Scan { src: str, i: u64, line: u64 = 1 }
+
+/// Move the cursor `k` bytes forward, counting the newlines it passes.
+priv fn Scan.adv(mut s: Scan, k: u64) {
+    let end = s.i + k
+    while s.i < end && s.i < s.src.len() {
+        if s.src.byte(s.i) == '\n' { s.line += 1 }
+        s.i += 1
+    }
+    s.i = end
+}
+
+priv fn Scan.fail(s: Scan, what: str) -> LexError { LexError { line: s.line, what: what.clone() } }
+
+/// An error reported at `line`, where a construct began, rather than where the scan
+/// gave up: for an unterminated string that is the line the reader must fix.
+priv fn Scan.fail_at(s: Scan, line: u64, what: str) -> LexError { LexError { line, what: what.clone() } }
+
+priv fn Scan.at(s: Scan, k: u64) -> u8 { if s.i + k < s.src.len() { s.src.byte(s.i + k) } else { 0u8 } }
+
+/// The 1-based line of byte offset `at`.
+pub fn line_at(src: str, at: u64) -> u64 {
+    let n: u64 = 1
+    let end = if at < src.len() { at } else { src.len() }
+    for i in 0..end {
+        if src.byte(i) == '\n' { n += 1 }
+    }
+    n
+}
+
+priv fn ident_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || (b >= '0' && b <= '9')
+}
+
+priv fn ident_start(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' }
+
+/// Skip a simple escape such as `\n`, `\u{e9}` or `\x41`. A backslash always consumes
+/// the next byte; `\u{` consumes through the closing brace.
+priv fn Scan.escape(mut s: Scan) -> () fails { LexError } {
+    s.adv(1)
+    if s.i >= s.src.len() { fail s.fail("unterminated escape") }
+    if s.src.byte(s.i) == 'u' && s.at(1) == '{' {
+        while s.i < s.src.len() && s.src.byte(s.i) != '}' { s.adv(1) }
+        if s.i >= s.src.len() { fail s.fail("unterminated unicode escape") }
+    }
+    s.adv(1)
+}
+
+/// Skip a quoted string body starting after the opening quote. `interp` says whether
+/// `$name` and `${..}` are interpolation (`".."` and `"""` yes, `b".."` and `c".."` no).
+priv fn Scan.quoted(mut s: Scan, interp: bool) -> () fails { LexError } {
+    let open = s.line
+    while s.i < s.src.len() {
+        let b = s.src.byte(s.i)
+        if b == '"' { s.adv(1); return }
+        if b == '\\' { s.escape()? }
+        else if interp && b == '$' {
+            if s.at(1) == '$' { s.adv(2) }
+            else if s.at(1) == '{' { s.braces()? }
+            else if ident_start(s.at(1)) {
+                s.adv(1)
+                while s.i < s.src.len() && ident_byte(s.src.byte(s.i)) { s.adv(1) }
+            } else { s.adv(1) }
+        } else { s.adv(1) }
+    }
+    fail s.fail_at(open, "unterminated string")
+}
+
+/// Skip a `${..}` group: balanced braces, with any string inside skipped whole.
+priv fn Scan.braces(mut s: Scan) -> () fails { LexError } {
+    let open = s.line
+    let depth: u64 = 0
+    while s.i < s.src.len() {
+        let b = s.src.byte(s.i)
+        if b == '{' { depth += 1; s.adv(1) }
+        else if b == '}' {
+            s.adv(1)
+            depth -= 1
+            if depth == 0 { return }
+        } else if b == '"' || b == '\'' { s.literal()? }
+        else { s.adv(1) }
+    }
+    fail s.fail_at(open, "unterminated interpolation")
+}
+
+/// Skip one string or character literal at the cursor, in any form.
+priv fn Scan.literal(mut s: Scan) -> () fails { LexError } {
+    let open = s.line
+    if s.src.byte(s.i) == '\'' {
+        s.adv(1)
+        if s.i < s.src.len() && s.src.byte(s.i) == '\\' { s.escape()? } else { s.adv(1) }
+        if s.i >= s.src.len() || s.src.byte(s.i) != '\'' { fail s.fail_at(open, "unterminated character literal") }
+        s.adv(1)
+        return
+    }
+    if s.at(1) == '"' && s.at(2) == '"' {
+        // Block string: a newline must follow the opener; it ends at the next `"""`.
+        s.adv(3)
+        if s.i >= s.src.len() || s.src.byte(s.i) != '\n' { fail s.fail_at(open, "a block string needs a newline after its opener") }
+        while s.i < s.src.len() {
+            if s.src.byte(s.i) == '\\' { s.escape()? }
+            else if s.src.byte(s.i) == '$' && s.at(1) == '{' { s.braces()? }
+            else if s.src.byte(s.i) == '"' && s.at(1) == '"' && s.at(2) == '"' { s.adv(3); return }
+            else { s.adv(1) }
+        }
+        fail s.fail_at(open, "unterminated block string")
+    }
+    s.adv(1)
+    s.quoted(true)?
+}
+
+/// Skip a raw string `r#".."#` whose opening quote follows the cursor, with `hashes`
+/// sharps on each side. The cursor sits on the quote.
+priv fn Scan.raw(mut s: Scan, hashes: u64) -> () fails { LexError } {
+    let open = s.line
+    s.adv(1)
+    while s.i < s.src.len() {
+        if s.src.byte(s.i) == '"' {
+            let all = true
+            for k in 0..hashes { if s.at(1 + k) != '#' { all = false } }
+            if all { s.adv(1 + hashes); return }
+        }
+        s.adv(1)
+    }
+    fail s.fail_at(open, "unterminated raw string")
+}
+
+/// Skip a number at the cursor: digits, underscores, `0x`, and a type suffix such as u8.
+/// A dot counts only when a digit follows, so a range `0..n` stays two tokens.
+priv fn Scan.number(mut s: Scan) {
+    while s.i < s.src.len() {
+        let c = s.src.byte(s.i)
+        if ident_byte(c) || (c == '.' && s.at(1) >= '0' && s.at(1) <= '9') { s.adv(1) } else { return }
+    }
+}
+
+/// Lex `src` into tokens. Numbers are skipped: no declaration needs one.
+pub fn lex(move src: str) -> Vec<Tok> fails { LexError } {
+    let s = Scan { src, i: 0, line: 1 }
+    let out: Vec<Tok> = []
+    while s.i < s.src.len() {
+        let b = s.src.byte(s.i)
+        let line = s.line
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { s.adv(1) }
+        else if b == '/' && s.at(1) == '/' {
+            while s.i < s.src.len() && s.src.byte(s.i) != '\n' { s.adv(1) }
+        } else if b == '"' {
+            let start = s.i
+            s.literal()?
+            out.push(Tok { text: s.src[start..s.i].clone(), line, ident: false })
+        } else if b == '\'' {
+            s.literal()?
+        } else if (b == 'r' || b == 'b' || b == 'c') && s.at(1) == '"' {
+            // A raw, byte or C string: verbatim, without interpolation. The cursor
+            // moves past both the prefix letter and the opening quote.
+            let start = s.i
+            s.adv(2)
+            s.quoted(false)?
+            out.push(Tok { text: s.src[start..s.i].clone(), line, ident: false })
+        } else if b == 'r' && s.at(1) == '#' {
+            // A raw string with hashes: `r#".."#` ends at the quote followed by the same
+            // number of sharps. An `r` not followed by a string is an identifier.
+            let hashes: u64 = 0
+            while s.at(1 + hashes) == '#' { hashes += 1 }
+            if s.at(1 + hashes) != '"' { out.push(Tok { text: "r", line, ident: true }); s.adv(1) }
+            else {
+                let start = s.i
+                s.adv(1 + hashes)
+                s.raw(hashes)?
+                out.push(Tok { text: s.src[start..s.i].clone(), line, ident: false })
+            }
+        } else if ident_start(b) {
+            let start = s.i
+            while s.i < s.src.len() && ident_byte(s.src.byte(s.i)) { s.adv(1) }
+            out.push(Tok { text: s.src[start..s.i].clone(), line, ident: true })
+        } else if b >= '0' && b <= '9' {
+            s.number()
+        } else {
+            out.push(Tok { text: s.src[s.i..s.i + 1].clone(), line, ident: false })
+            s.adv(1)
+        }
+    }
+    out
+}

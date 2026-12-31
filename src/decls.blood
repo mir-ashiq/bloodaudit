@@ -1,0 +1,438 @@
+/// The declaration extractor: what a Blood file declares, read from tokens. It finds
+/// every `fn`, `layer`, `service` and `extern service` with its `needs { .. }` row, the
+/// attributes that mark native entry points, the call sites inside function bodies,
+/// and the `provide { .. }` blocks that wire host layers. It is a token-level reader,
+/// not a type checker: it never resolves a name, so each `needs` entry is kept exactly
+/// as written and resolved later against the whole dependency closure.
+namespace bloodaudit.decls
+
+/// What kind of definition a row belongs to.
+@derive(Eq, Copy)
+pub enum DefKind { Fn, Layer, Service, ExternService, ImplOp }
+
+/// A definition with a `needs` row, or one that matters for capability analysis.
+pub struct Def {
+    pub kind: DefKind,
+    /// The name as written, without its namespace: `retry`, `CronSchedule.parse`,
+    /// `Fetcher.Live`.
+    pub name: str,
+    /// The namespace in force where it was declared, `""` when none.
+    pub ns: str,
+    /// For a layer, the service it implements, as written.
+    pub target: str,
+    /// For `layer Q = { A, B }`, the members.
+    pub composite: Vec<str>,
+    /// The `needs { .. }` entries, as written.
+    pub needs: Vec<str>,
+    /// Attribute names written before the definition, such as `export`, `c_fn`,
+    /// `indirect`, `inline`, `objc_block`, `derive`.
+    pub attrs: Vec<str>,
+    /// For an `extern service`, the C symbols its operations bind.
+    pub symbols: Vec<str>,
+    pub line: u64,
+    pub is_pub: bool,
+    /// Call sites in the body: `name(` or `a.b.name(`.
+    pub calls: Vec<Call>,
+    /// Each `provide { .. }` block in the body, as the names it lists.
+    pub provides: Vec<Vec<str>>,
+}
+
+pub struct Call { pub name: str, pub line: u64 }
+
+/// Everything one file declares.
+pub struct FileDecls {
+    pub defs: Vec<Def>,
+    pub has_main: bool,
+    /// Lines that call `std.perf.now_ns`, the timer that needs no capability.
+    pub timer_lines: Vec<u64>,
+    /// Lines that call through `std.os.Libc`, which goes around the services.
+    pub libc_lines: Vec<u64>,
+    /// Lines that use `std.Unsafe`.
+    pub unsafe_lines: Vec<u64>,
+}
+
+priv struct Cursor { toks: Vec<bloodaudit.lex.Tok>, i: u64 = 0 }
+
+/// Whether the token `k` places ahead is the punctuation `text`.
+priv fn Cursor.punct_at(c: Cursor, k: u64, text: str) -> bool {
+    c.i + k < c.toks.len() && !c.toks[c.i + k].ident && c.toks[c.i + k].text == text
+}
+
+priv fn Cursor.is_punct(c: Cursor, text: str) -> bool { c.punct_at(0, text) }
+
+priv fn Cursor.ident_at(c: Cursor, k: u64) -> bool { c.i + k < c.toks.len() && c.toks[c.i + k].ident }
+
+priv fn Cursor.line(c: Cursor) -> u64 { if c.i < c.toks.len() { c.toks[c.i].line } else { 0 } }
+
+priv fn Cursor.fail(c: Cursor, what: str) -> bloodaudit.lex.LexError {
+    bloodaudit.lex.LexError { line: c.line(), what: what.clone() }
+}
+
+/// Whether `k` names a token that opens a bracket group.
+priv fn is_open(t: bloodaudit.lex.Tok) -> bool { !t.ident && (t.text == "(" || t.text == "{" || t.text == "[") }
+
+/// The closer that matches an opener token's text.
+priv fn closer_of(open: str) -> str {
+    if open == "(" { ")" } else if open == "{" { "}" } else { "]" }
+}
+
+/// Read a dotted name: `a`, `a.b`, `Type.method`. Stops at anything else.
+priv fn Cursor.dotted(mut c: Cursor) -> str fails { bloodaudit.lex.LexError } {
+    if !c.ident_at(0) { fail c.fail("expected a name") }
+    let out: str = ""
+    out.push(c.toks[c.i].text.clone())
+    c.i += 1
+    while c.punct_at(0, ".") && c.ident_at(1) {
+        c.i += 1
+        out.push(".")
+        out.push(c.toks[c.i].text.clone())
+        c.i += 1
+    }
+    out
+}
+
+/// Skip `<..>` generic arguments when the cursor sits on `<`.
+priv fn Cursor.generics(mut c: Cursor) {
+    if !c.is_punct("<") { return }
+    let depth: u64 = 0
+    while c.i < c.toks.len() {
+        if c.is_punct("<") { depth += 1 }
+        else if c.is_punct(">") {
+            depth -= 1
+            c.i += 1
+            if depth == 0 { return }
+            continue
+        }
+        c.i += 1
+    }
+}
+
+/// Skip a balanced bracket group of any kind, nested groups included. The cursor sits
+/// on the opener and ends after its closer.
+priv fn Cursor.group(mut c: Cursor) -> () fails { bloodaudit.lex.LexError } {
+    if !c.ident_at(0) && !is_open(c.toks[c.i]) { fail c.fail("expected an opening bracket") }
+    let open = c.toks[c.i].text
+    let close = closer_of(open)
+    let depth: u64 = 0
+    while c.i < c.toks.len() {
+        let t = c.toks[c.i]
+        if t.ident { c.i += 1; continue }
+        if t.text == open { depth += 1; c.i += 1; continue }
+        if t.text == close {
+            depth -= 1
+            c.i += 1
+            if depth == 0 { return }
+            continue
+        }
+        c.i += 1
+    }
+    fail c.fail("unbalanced '${open}'")
+}
+
+/// A `needs { a, b }` list of dotted names. The cursor sits on `needs`.
+priv fn Cursor.needs_list(mut c: Cursor) -> Vec<str> fails { bloodaudit.lex.LexError } {
+    let out: Vec<str> = []
+    c.i += 1
+    if !c.is_punct("{") { fail c.fail("expected '{' after needs") }
+    c.i += 1
+    while c.i < c.toks.len() && !c.is_punct("}") {
+        if c.is_punct(",") { c.i += 1 }
+        else { out.push(c.dotted()?); c.generics() }
+    }
+    if !c.is_punct("}") { fail c.fail("unterminated needs list") }
+    c.i += 1
+    out
+}
+
+/// Words that introduce a statement and are never a call.
+priv fn is_keyword(t: str) -> bool {
+    t == "if" || t == "while" || t == "for" || t == "loop" || t == "match" || t == "return" || t == "break" || t == "continue"
+        || t == "else" || t == "fail" || t == "defer" || t == "errdefer" || t == "let" || t == "assert" || t == "try" || t == "catch"
+        || t == "is" || t == "in" || t == "move" || t == "mut" || t == "view" || t == "region" || t == "fn" || t == "provide"
+}
+
+/// Words that start a top-level declaration.
+priv fn is_decl_keyword(t: str) -> bool {
+    t == "fn" || t == "struct" || t == "enum" || t == "trait" || t == "impl" || t == "service" || t == "layer" || t == "extern"
+        || t == "shareable" || t == "const" || t == "type" || t == "test" || t == "namespace" || t == "linear" || t == "priv" || t == "pub"
+        || t == "static" || t == "sealed"
+}
+
+/// Walk a function body and collect call sites, `provide { .. }` blocks, and the
+/// lines of host-touching names. The cursor sits on the body's `{` and ends after its
+/// matching `}`. Every bracket kind is tracked so a `}` inside a `(` never ends the body.
+priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u64>, Vec<u64>) fails { bloodaudit.lex.LexError } {
+    let calls: Vec<Call> = []
+    let provides: Vec<Vec<str>> = []
+    let timer: Vec<u64> = []
+    let libc: Vec<u64> = []
+    let unsafe_uses: Vec<u64> = []
+    c.i += 1
+    let depth: u64 = 1
+    while c.i < c.toks.len() {
+        let t = c.toks[c.i]
+        if !t.ident {
+            if is_open(t) { depth += 1; c.i += 1; continue }
+            if t.text == ")" || t.text == "]" || t.text == "}" {
+                // Every closer balances its own opener; only the body's `}` can end it.
+                depth -= 1
+                c.i += 1
+                if depth == 0 { return (calls, provides, timer, libc, unsafe_uses) }
+                continue
+            }
+            c.i += 1
+            continue
+        }
+        if t.text == "provide" && c.punct_at(1, "{") {
+            c.i += 2
+            let names: Vec<str> = []
+            while c.i < c.toks.len() && !c.is_punct("}") {
+                if c.is_punct(",") || c.is_punct("=") { c.i += 1 }
+                else { names.push(c.dotted()?); c.generics() }
+            }
+            if !c.is_punct("}") { fail c.fail("unterminated provide list") }
+            c.i += 1
+            depth -= 1
+            provides.push(names)
+            continue
+        }
+        if is_keyword(t.text) { c.i += 1; continue }
+        let name = c.dotted()?
+        if c.is_punct("<") { c.generics() }
+        if c.is_punct("(") {
+            calls.push(Call { name: name.clone(), line: t.line })
+            c.group()?
+        }
+        if name == "std.perf.now_ns" { timer.push(t.line) }
+        if name.starts_with("std.os.Libc") { libc.push(t.line) }
+        if name == "std.Unsafe" || name.starts_with("std.Unsafe.") { unsafe_uses.push(t.line) }
+    }
+    fail c.fail("unbalanced function body")
+}
+
+/// Skip forward to the next `{` at this level, over `(..)`, `[..]` and `<..>`.
+priv fn Cursor.skip_to_body(mut c: Cursor) -> () fails { bloodaudit.lex.LexError } {
+    while c.i < c.toks.len() && !c.is_punct("{") {
+        if is_open(c.toks[c.i]) { c.group()? }
+        else if c.is_punct("<") { c.generics() }
+        else { c.i += 1 }
+    }
+    if !c.is_punct("{") { fail c.fail("expected a body") }
+}
+
+/// Skip a `const`, `static` or `type` item: its header and value, up to the next
+/// declaration keyword or attribute at bracket depth zero.
+priv fn Cursor.skip_item(mut c: Cursor) {
+    let bracket: u64 = 0
+    while c.i < c.toks.len() {
+        let p = c.toks[c.i]
+        if !p.ident && is_open(p) { bracket += 1 }
+        else if !p.ident && (p.text == ")" || p.text == "}" || p.text == "]") {
+            if bracket == 0 { return }
+            bracket -= 1
+        } else if bracket == 0 && ((p.ident && is_decl_keyword(p.text)) || (!p.ident && p.text == "@")) { return }
+        c.i += 1
+    }
+}
+
+priv struct Container { kind: str, body_depth: u64 }
+
+/// Extract declarations from already lexed tokens.
+pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloodaudit.lex.LexError } {
+    let c = Cursor { toks }
+    let defs: Vec<Def> = []
+    let timer: Vec<u64> = []
+    let libc: Vec<u64> = []
+    let unsafe_uses: Vec<u64> = []
+    let attrs: Vec<str> = []
+    let ns: str = ""
+    let depth: u64 = 0
+    let stack: Vec<Container> = []
+    let is_pub = false
+    let has_main = false
+    while c.i < c.toks.len() {
+        let t = c.toks[c.i]
+        let at_decl = if stack.len() == 0 { depth == 0 } else { depth == stack[stack.len() - 1].body_depth }
+        if !t.ident {
+            if t.text == "{" {
+                depth += 1
+                c.i += 1
+            } else if t.text == "}" {
+                if stack.len() != 0 && depth == stack[stack.len() - 1].body_depth { let _ = try stack.pop() }
+                if depth > 0 { depth -= 1 }
+                c.i += 1
+            } else if t.text == "@" && at_decl && c.ident_at(1) {
+                attrs.push(c.toks[c.i + 1].text.clone())
+                c.i += 2
+                if c.is_punct("(") { c.group()? }
+            } else { c.i += 1 }
+            continue
+        }
+        if !at_decl { c.i += 1; continue }
+        if t.text == "namespace" {
+            c.i += 1
+            ns = c.dotted()?
+            continue
+        }
+        if t.text == "pub" || t.text == "priv" {
+            is_pub = t.text == "pub"
+            c.i += 1
+            continue
+        }
+        if t.text == "shareable" || t.text == "linear" || t.text == "sealed" {
+            attrs.push(t.text.clone())
+            c.i += 1
+            continue
+        }
+        if t.text == "extern" {
+            c.i += 1
+            if !c.ident_at(0) || c.toks[c.i].text != "service" { continue }
+            c.i += 1
+            let name = c.dotted()?
+            c.skip_to_body()?
+            let symbols: Vec<str> = []
+            let body_start = c.i
+            c.group()?
+            for k in body_start + 1..c.i - 1 {
+                if c.punct_at_at(k, "=") && k + 1 < c.toks.len() && bloodaudit.lex.Tok.is_string(c.toks[k + 1]) {
+                    symbols.push(bloodaudit.lex.Tok.string_value(c.toks[k + 1]))
+                }
+            }
+            defs.push(Def { kind: DefKind.ExternService, name, ns: ns.clone(), target: "", composite: [], needs: [], attrs: attrs.clone(), symbols, line: t.line, is_pub, calls: [], provides: [] })
+            // The body was consumed whole above, so no container or depth is opened
+            // here: doing both would leave every later declaration invisible.
+            attrs = []
+            is_pub = false
+            continue
+        }
+        if t.text == "service" {
+            c.i += 1
+            let name = c.dotted()?
+            c.skip_to_body()?
+            defs.push(Def { kind: DefKind.Service, name, ns: ns.clone(), target: "", composite: [], needs: [], attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+            stack.push(Container { kind: "service", body_depth: depth + 1 })
+            depth += 1
+            c.i += 1
+            attrs = []
+            is_pub = false
+            continue
+        }
+        if t.text == "layer" {
+            c.i += 1
+            let name = c.dotted()?
+            let target: str = ""
+            let composite: Vec<str> = []
+            let needs: Vec<str> = []
+            if c.is_punct(":") {
+                c.i += 1
+                target = c.dotted()?
+                c.generics()
+            }
+            let is_composite = c.is_punct("=")
+            if is_composite {
+                c.i += 1
+                if !c.is_punct("{") { fail c.fail("expected '{' after 'layer = '") }
+                c.i += 1
+                while c.i < c.toks.len() && !c.is_punct("}") {
+                    if c.is_punct(",") { c.i += 1 } else { composite.push(c.dotted()?); c.generics() }
+                }
+                if !c.is_punct("}") { fail c.fail("unterminated composite layer") }
+                c.i += 1
+            }
+            while !is_composite && c.i < c.toks.len() && !c.is_punct("{") {
+                if c.toks[c.i].ident && c.toks[c.i].text == "needs" { needs = c.needs_list()? }
+                else if c.toks[c.i].ident && c.toks[c.i].text == "fails" { c.i += 1; if c.is_punct("{") { c.group()? } }
+                else { c.i += 1 }
+            }
+            let has_body = c.is_punct("{")
+            defs.push(Def { kind: DefKind.Layer, name, ns: ns.clone(), target, composite, needs, attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+            attrs = []
+            is_pub = false
+            if has_body {
+                stack.push(Container { kind: "layer", body_depth: depth + 1 })
+                depth += 1
+                c.i += 1
+            }
+            continue
+        }
+        if t.text == "impl" {
+            c.skip_to_body()?
+            stack.push(Container { kind: "impl", body_depth: depth + 1 })
+            depth += 1
+            c.i += 1
+            attrs = []
+            is_pub = false
+            continue
+        }
+        if t.text == "struct" || t.text == "enum" || t.text == "trait" {
+            c.i += 1
+            let _ = c.dotted()?
+            c.generics()
+            c.skip_to_body()?
+            c.group()?
+            attrs = []
+            is_pub = false
+            continue
+        }
+        if t.text == "const" || t.text == "static" || t.text == "type" {
+            c.i += 1
+            c.skip_item()
+            attrs = []
+            is_pub = false
+            continue
+        }
+        if t.text == "test" {
+            c.i += 1
+            c.skip_to_body()?
+            c.group()?
+            attrs = []
+            is_pub = false
+            continue
+        }
+        if t.text == "fn" {
+            c.i += 1
+            let name = c.dotted()?
+            c.generics()
+            if c.is_punct("(") { c.group()? }
+            let needs: Vec<str> = []
+            // The header ends at the body's `{`, or at the `}` of an enclosing service
+            // when the operation is declared without a body.
+            while c.i < c.toks.len() && !c.is_punct("{") && !c.is_punct("}") {
+                if c.toks[c.i].ident && c.toks[c.i].text == "needs" { needs = c.needs_list()? }
+                else if c.toks[c.i].ident && (c.toks[c.i].text == "fails" || c.toks[c.i].text == "from" || c.toks[c.i].text == "ensures") {
+                    c.i += 1
+                    if c.is_punct("{") { c.group()? }
+                } else { c.i += 1 }
+            }
+            let kind = if stack.len() != 0 && stack[stack.len() - 1].kind == "impl" { DefKind.ImplOp } else { DefKind.Fn }
+            // A service operation is declared without a body: `fn get() -> u64`.
+            if !c.is_punct("{") {
+                defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+                attrs = []
+                is_pub = false
+                continue
+            }
+            let (calls, provides, t_lines, l_lines, u_lines) = c.body()?
+            for l in move t_lines { timer.push(l) }
+            for l in move l_lines { libc.push(l) }
+            for l in move u_lines { unsafe_uses.push(l) }
+            if kind is DefKind.Fn && (name == "main" || name.ends_with(".main")) { has_main = true }
+            defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls, provides })
+            attrs = []
+            is_pub = false
+            continue
+        }
+        c.i += 1
+    }
+    FileDecls { defs, has_main, timer_lines: timer, libc_lines: libc, unsafe_lines: unsafe_uses }
+}
+
+/// Whether token `k` places ahead is the punctuation `text`; `k` is an absolute index.
+priv fn Cursor.punct_at_at(c: Cursor, k: u64, text: str) -> bool {
+    k < c.toks.len() && !c.toks[k].ident && c.toks[k].text == text
+}
+
+/// Lex and extract from source text.
+pub fn extract(move src: str) -> FileDecls fails { bloodaudit.lex.LexError } {
+    from_tokens(bloodaudit.lex.lex(src)?)?
+}

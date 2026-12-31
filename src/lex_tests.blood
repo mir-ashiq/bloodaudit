@@ -1,0 +1,152 @@
+namespace bloodaudit.lex
+
+priv fn idents(src: str) -> Vec<str> fails { LexError } {
+    let toks = lex(src.clone())?
+    [t.text.clone() for t in toks if t.ident]
+}
+
+priv fn all(src: str) -> Vec<str> fails { LexError } {
+    let toks = lex(src.clone())?
+    [t.text.clone() for t in toks]
+}
+
+test "lex: a need inside a line comment or a doc comment is not a token" {
+    assert idents("// needs { std.sys.Net }\nfn f() {}\n")? == ["fn", "f"]
+    assert idents("/// needs { std.sys.Net }\nfn f() {}\n")? == ["fn", "f"]
+    assert idents("fn f() {} // needs { std.sys.Net }")? == ["fn", "f"]
+}
+
+test "lex: nothing inside a plain string is a token, and code after it is" {
+    assert idents("let s = \"needs { std.sys.Net }\"\nfn g() needs { std.sys.Fs } {}\n")? == ["let", "s", "fn", "g", "needs", "std", "sys", "Fs"]
+    assert idents("let s = \"a\\\"needs { }\\\"b\"\nfn h() {}\n")? == ["let", "s", "fn", "h"]
+}
+
+test "lex: interpolation with nested strings and braces ends at the right quote" {
+    // Builds: let s = "${if ok { "needs { std.sys.Net }" } else { "}" }}"
+    let q: str = "\""
+    let src: str = "let s = "
+    src.push(q)
+    src.push("$")
+    src.push("{if ok { ")
+    src.push(q); src.push("needs { std.sys.Net }"); src.push(q)
+    src.push(" } else { ")
+    src.push(q); src.push("}"); src.push(q)
+    src.push(" }}")
+    src.push(q)
+    src.push("\nfn after() needs { std.sys.Fs } {}\n")
+    // Everything inside the string, nested literals and all, is not a token.
+    assert idents(src)? == ["let", "s", "fn", "after", "needs", "std", "sys", "Fs"]
+    let simple: str = "let s = "
+    simple.push(q); simple.push("$"); simple.push("name and $"); simple.push("{x.y} and $$literal"); simple.push(q)
+    simple.push("\nfn k() {}\n")
+    assert idents(simple)? == ["let", "s", "fn", "k"]
+}
+
+test "lex: raw, block, byte and C strings are verbatim" {
+    assert idents("let a = r\"needs { std.sys.Net }\"\nfn f() {}\n")? == ["let", "a", "fn", "f"]
+    assert idents("let a = r#\"needs { \"std.sys.Net\" }\"#\nfn f() {}\n")? == ["let", "a", "fn", "f"]
+    assert idents("let a = \"\"\"\nneeds { std.sys.Net }\n\"\"\"\nfn f() {}\n")? == ["let", "a", "fn", "f"]
+    assert idents("let a = b\"needs { std.sys.Net }\"\nfn f() {}\n")? == ["let", "a", "fn", "f"]
+    assert idents("let a = c\"needs { std.sys.Net }\"\nfn f() {}\n")? == ["let", "a", "fn", "f"]
+    assert idents("let a = b\"$${not_interp}\"\nfn f() {}\n")? == ["let", "a", "fn", "f"]
+}
+
+test "lex: an identifier r is still an identifier when no string follows" {
+    assert idents("let r = 1\nlet rate = r\n")? == ["let", "r", "let", "rate", "r"]
+    assert all("let h = r#")? == ["let", "h", "=", "r", "#"]
+}
+
+test "lex: character literals hide quotes and braces" {
+    assert idents("let q = '\"'\nlet c = '\\''\nlet n = '\\n'\nlet u = '\\u{e9}'\nlet b = '{'\nfn f() {}\n")? == ["let", "q", "let", "c", "let", "n", "let", "u", "let", "b", "fn", "f"]
+}
+
+test "lex: punctuation is one token per byte and numbers vanish" {
+    assert all("a.b<c>(d: u64, e: [u8; 3]) -> u32 needs { x } { 1u8 0x1F 1_000 1.5 0..n }")? ==
+        ["a", ".", "b", "<", "c", ">", "(", "d", ":", "u64", ",", "e", ":", "[", "u8", ";", "]", ")", "-", ">", "u32", "needs", "{", "x", "}", "{", ".", ".", "n", "}"]
+}
+
+test "lex: line numbers count newlines inside comments and strings" {
+    let toks = lex("// a\n// b\nfn f() {}\nlet s = \"x\ny\nz\"\n// c\nlet g = 1\n")?
+    let lines = [(t.text.clone(), t.line) for t in toks if t.ident && (t.text == "fn" || t.text == "let")]
+    assert lines == [("fn", 3), ("let", 4), ("let", 8)]
+}
+
+test "lex: unterminated strings and block strings are errors with a line" {
+    let cases = ["fn f() { let s = \"open }\n}", "let s = \"\"\"needs a newline\"\"\"", "let s = r#\"open", "let c = 'a"]
+    let wants = ["unterminated string", "needs a newline", "unterminated raw string", "unterminated character"]
+    for i in 0..cases.len() {
+        let got: str = try { let _ = lex(cases[i].clone())?; "" } catch { e => "${e.what}" }
+        assert got.contains(wants[i])
+    }
+    let outcome: Option<LexError> = try { let _ = lex("fn f() {\n  let s = \"open\n}")?; .None } catch { e => .Some(e) }
+    let .Some(err) = outcome else { assert false; return }
+    assert err.line == 2
+}
+
+/// Escape `body` for a plain Blood string: quotes, backslashes, dollars and newlines.
+priv fn quoted(body: str) -> str {
+    let out: str = "\""
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == '"' { out.push("\\\"") }
+        else if b == '\\' { out.push("\\\\") }
+        else if b == '$' { out.push("$$") }
+        else if b == '\n' { out.push("\\n") }
+        else { out.push(body[i..i + 1]) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn body_from(mut random: std.Tape, words: Vec<str>, quotes: bool) -> str {
+    let body: str = ""
+    for _ in 0..random.pick(12) {
+        body.push(words[random.pick(words.len())])
+        body.push(" ")
+        if quotes && random.pick(3) == 0 { body.push("\"") }
+    }
+    body
+}
+
+priv const WORDS: Vec<str> = ["needs", "std", "sys", "Net", "fn", "{", "}", "//", "$$name", "r", "'"]
+
+/// Whatever text appears between quotes yields no token from inside it, in the two
+/// forms that escape a quote.
+test "lex: no escaped string form leaks a token" (seed: u64, mut random: std.Tape) {
+    let body = body_from(mut random, WORDS, true)
+    let q = quoted(body)
+    let forms: Vec<str> = [q, "\"\"\"\n${body}\n\"\"\""]
+    for f in move forms {
+        let src = "fn before() {}\nlet s = ${f}\nfn after() {}\n"
+        assert idents(src)? == ["fn", "before", "let", "s", "fn", "after"]
+    }
+}
+
+/// The verbatim forms end at their own closing quote and nothing inside is a token.
+test "lex: no verbatim string form leaks a token" (seed: u64, mut random: std.Tape) {
+    let body = body_from(mut random, WORDS, false)
+    let forms: Vec<str> = ["r\"${body}\"", "b\"${body}\"", "c\"${body}\"", "r#\"${body}\"#"]
+    for f in move forms {
+        let src = "fn before() {}\nlet s = ${f}\nfn after() {}\n"
+        assert idents(src)? == ["fn", "before", "let", "s", "fn", "after"]
+    }
+}
+
+/// Inserting blanks, newlines and comments between tokens never changes the tokens.
+/// `/* .. */` is not a comment in Blood, so it must show up as tokens.
+test "lex: whitespace and comments between tokens do not change them" (seed: u64, mut random: std.Tape) {
+    let pieces: Vec<str> = ["fn", "f", "(", ")", "needs", "{", "std", ".", "sys", ".", "Net", "}", "{", "}"]
+    // Every filler separates tokens: two identifiers with nothing between them
+    // are one identifier, which is correct and not what this property is about.
+    let fillers: Vec<str> = [" ", "\n", "// c\n", "\t", " \n// x\n "]
+    let src: str = ""
+    for p in move pieces {
+        src.push(p)
+        src.push(fillers[random.pick(fillers.len())])
+    }
+    src.push(" /* x */ ")
+    let toks = lex(src)?
+    let got = [t.text.clone() for t in toks]
+    let want: Vec<str> = ["fn", "f", "(", ")", "needs", "{", "std", ".", "sys", ".", "Net", "}", "{", "}", "/", "*", "x", "*", "/"]
+    assert got == want
+}

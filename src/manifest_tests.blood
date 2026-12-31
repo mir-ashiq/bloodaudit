@@ -1,0 +1,127 @@
+namespace bloodaudit.manifest
+
+priv const REAL_LOCK: str = "Lock {\n  deps: [\n    LockedDep {\n      name: \"schedule\"\n      url: \"https://github.com/anomalyco/blood.git\"\n      version: \"0.1.0\"\n      ref: \"refs/tags/v0.0.28\"\n      commit: \"c3b7430d145ebedb7248e0b92a86780d14c8c211\"\n      hash: \"blake3:f100f2c5ecd7f5d72a682e2fef1eb601c3da48ea545c9463973704b392633b54\"\n      path: \"pkg/schedule\"\n      caps: [.Clock]\n    }\n  ]\n}\n"
+
+priv fn refused(file: str, text: str, needle: str) {
+    let got: str = try { let _ = parse_package(file, text.clone())?; "" } catch { e => "${e.file}: ${e.what}" }
+    assert got.contains(needle)
+}
+
+priv fn refused_lock(text: str, needle: str) {
+    let got: str = try { let _ = parse_lock("package.lock", text.clone())?; "" } catch { e => "${e.what}" }
+    assert got.contains(needle)
+}
+
+test "manifest: reads the lock the compiler wrote for schedule" {
+    let lock = parse_lock("package.lock", move REAL_LOCK)?
+    assert lock.schema_version == 1
+    assert lock.deps.len() == 1
+    let d = lock.deps[0].clone()
+    assert d.name == "schedule"
+    assert d.version == "0.1.0"
+    assert d.url == "https://github.com/anomalyco/blood.git"
+    assert d.git_ref == "refs/tags/v0.0.28"
+    assert d.commit == "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+    assert d.hash.starts_with("blake3:")
+    assert d.path == "pkg/schedule"
+    assert bloodaudit.caps.words(d.caps) == ["Clock"]
+    assert !d.allow_ffi && !d.test_only && d.deps == []
+}
+
+test "manifest: reads a package with every dependency source kind" {
+    let text = "Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    entry: \"app.main\"\n    deps: [\n        Dep { name: \"csv\", source: .Blood }\n        Dep { name: \"http\", source: .Blood, caps: [.Net, .Fs, .Clock], allow_ffi: false }\n        Dep { name: \"thing\", source: .Git { url: \"https://github.com/x/thing.git\", tag: \"v1.0.0\" }, allow_callbacks: [\"on_done\"] }\n        Dep { name: \"near\", source: .Path { path: \"near\" }, caps: [.Fs] }\n        Dep { name: \"sibling\" }\n    ]\n    test_deps: [Dep { name: \"verify\", source: .Blood }]\n    grants: [\n        Grant { via: [\"http\", \"tls\"], source: .Blood, caps: [.Fs] }\n        Grant { via: [\"thing\", \"deep\"], source: .Git { url: \"https://github.com/x/thing.git\" }, allow_ffi: true }\n    ]\n    caps: []\n    test_caps: [.Stdio]\n    toolchain: \"0.0.28\"\n}\n"
+    let p = parse_package("package.blood", move text)?
+    assert p.name == "app" && p.version == "0.1.0" && p.entry == "app.main" && p.toolchain == "0.0.28"
+    assert p.deps.len() == 5 && p.test_deps.len() == 1
+    assert p.deps[0].source is DepSource.Blood && p.deps[0].source.is_external()
+    assert bloodaudit.caps.words(p.deps[1].caps) == ["Fs", "Net", "Clock"]
+    assert p.deps[1].name == "http"
+    match p.deps[2].clone().source {
+        DepSource.Git { url, tag, path, .. } => {
+            assert url == "https://github.com/x/thing.git" && tag == "v1.0.0" && path == ""
+        }
+        _ => assert false
+    }
+    assert p.deps[2].allow_callbacks == ["on_done"]
+    assert p.deps[3].source is DepSource.Path && !p.deps[3].source.is_external()
+    match p.deps[3].clone().source {
+        DepSource.Path { path } => assert path == "near",
+        _ => assert false
+    }
+    assert p.deps[4].source is DepSource.Workspace && p.deps[4].source.kind_word() == "workspace"
+    match p.caps {
+        .Some(v) => assert v == [],
+        .None => assert false
+    }
+    assert bloodaudit.caps.words(p.test_caps) == ["Stdio"]
+    assert p.grants.len() == 2
+    assert p.grants[0].via == ["http", "tls"] && p.grants[0].source is GrantSource.Blood
+    assert p.grants[1].allow_ffi && p.grants[1].caps == []
+}
+
+test "manifest: a package with no caps has none when fetched, and that is .None" {
+    let p = parse_package("package.blood", "Package { name: \"x\", caps: [] }")?
+    match p.caps {
+        .Some(v) => assert v == [],
+        .None => assert false
+    }
+    let q = parse_package("package.blood", "Package { name: \"x\" }")?
+    assert q.caps is .None
+}
+
+test "manifest: reads an ffi block with link blocks and archives" {
+    let text = "Package {\n    name: \"quic\"\n    caps: [.Net, .Clock, .Fs]\n    test_caps: [.Scheduler]\n    deps: [Dep { name: \"tls\", caps: [.Fs] }]\n    ffi: Ffi {\n        symbols: [\n            \"blood_quic_tls_client_new\",\n            \"blood_quic_udp_recv_batch\",\n        ]\n        linux: Link {\n            c_sources: [\"quic_shim.c\"]\n            c_flags: [\"-std=c11\", \"-O2\"]\n            libs: [\"ngtcp2\", \"ssl\", \"crypto\"]\n            ld_flags: [\"-L/usr/local/lib\"]\n            future_field: true\n        }\n        archives: [Archive { target: \"linux-x86_64\", url: \"https://example.com/a.tar.gz\", sha256: \"0000\" }]\n    }\n}\n"
+    let p = parse_package("package.blood", move text)?
+    let .Some(f) = p.ffi else { assert false; return }
+    assert f.symbols == ["blood_quic_tls_client_new", "blood_quic_udp_recv_batch"]
+    assert f.c_sources == ["quic_shim.c"]
+    assert f.libs == ["ngtcp2", "ssl", "crypto"]
+    assert f.links == ["linux"]
+    assert f.archives.len() == 1 && f.archives[0].url == "https://example.com/a.tar.gz"
+    let .Some(declared) = p.caps else { assert false; return }
+    assert bloodaudit.caps.words(declared) == ["Fs", "Net", "Clock"]
+}
+
+test "manifest: reads a workspace with members and grants" {
+    let w = parse_workspace("workspace.blood", "/// Doc.\nWorkspace {\n    members: [\"std\", \"compiler\", \"pkg/**\", \"apps/*\"]\n    grants: [Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }]\n    toolchain: \"0.0.28\"\n}\n")?
+    assert w.members == ["std", "compiler", "pkg/**", "apps/*"]
+    assert w.grants.len() == 1 && w.grants[0].via == ["http", "tls.io"]
+    assert w.toolchain == "0.0.28"
+}
+
+test "manifest: refuses fields it does not know, because one could hide authority" {
+    refused("package.blood", "Package { name: \"x\", caps: [.Net], extra: true }", "no field 'extra'")
+    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Blood, caps: [.Net], allow_ffi: true, sneaky: [.Fs] }] }", "no field 'sneaky'")
+    refused("package.blood", "Package { name: \"x\", grants: [Grant { via: [\"a\", \"b\"], source: .Blood, caps: [.Fs], more: 1 }] }", "no field 'more'")
+    refused_lock("Lock { deps: [LockedDep { name: \"a\", hash: \"blake3:x\", rev: \"r\", hidden: [.Net] }] }", "no field 'hidden'")
+    refused("workspace.blood", "Workspace { members: [] }", "expected 'Package'")
+}
+
+test "manifest: refuses duplicate fields and interpolated strings" {
+    refused("package.blood", "Package { name: \"x\", caps: [], caps: [.Net] }", "appears twice")
+    refused("package.blood", "Package { name: \"x$${y}\" }", "interpolated")
+}
+
+test "manifest: refuses invalid names, capability words and escaping paths" {
+    refused("package.blood", "Package { name: \"9bad\" }", "not a valid package name")
+    refused("package.blood", "Package { name: \"a..b\" }", "not a valid package name")
+    // The escape is refused before the name is even read: both outcomes refuse the file.
+    refused("package.blood", "Package { name: \"bad\\u{00e9}\" }", "unsupported escape")
+    refused("package.blood", "Package { name: \"x\", caps: [.Network] }", "unknown capability")
+    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Path { path: \"../outside\" } }] }", "leaves the project")
+    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Path { path: \"/etc\" } }] }", "leaves the project")
+    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Git { url: \"u\", path: \"../up\" } }] }", "leaves its repository")
+    refused_lock("Lock { deps: [LockedDep { name: \"a\", hash: \"blake3:x\", rev: \"r\", path: \"..\\\\x\" }] }", "leaves its repository")
+    refused("package.blood", "Package { name: \"x\", deps: [Dep { name: \"y\", source: .Registry }] }", "unknown source")
+}
+
+test "manifest: refuses a lock from another schema and a grant with too few hops" {
+    refused_lock("Lock { schema_version: 2, deps: [] }", "schema version 2")
+    refused("package.blood", "Package { name: \"x\", grants: [Grant { via: [\"a\"], source: .Blood }] }", "needs a direct dependency")
+    refused("package.blood", "Package { name: \"x\", grants: [Grant { via: [\"a\", \"b\"], source: .Dropbox }] }", ".Blood or .Git")
+}
+
+test "manifest: names and paths" {
+    assert name_ok("a") && name_ok("a.b_c-1") && name_ok("_x") && !name_ok("") && !name_ok("a.") && !name_ok(".a") && !name_ok("a b") && !name_ok("a/b")
+    assert path_confined("src") && path_confined("pkg/http") && !path_confined("") && !path_confined("/abs") && !path_confined("a/../b") && !path_confined("a//b") && !path_confined("C:x") && !path_confined("a\\b")
+}

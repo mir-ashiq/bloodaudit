@@ -1,0 +1,144 @@
+namespace bloodaudit.data
+
+priv fn ok(src: str) -> Data {
+    try { parse(src.clone())? } catch { DataError { .. } => { assert false ; Data.Bool { value: false } } }
+}
+
+priv fn fails_with(src: str, needle: str) {
+    let got: str = ""
+    try { let _ = parse(src.clone())?; got = "" } catch { DataError { what, .. } => { got = what } }
+    assert got.contains(needle)
+}
+
+test "data: reads a manifest with a tag, a list, words and strings" {
+    let d = ok("Package {\n    name: \"app\"\n    version: \"0.1.0\"\n    deps: [Dep { name: \"csv\", source: .Blood }]\n}\n")
+    let fields = Data.tag(d, "Package", ["name", "version", "deps"])?
+    assert DataField.text(fields, "name")? == "app"
+    assert DataField.text(fields, "version")? == "0.1.0"
+    let deps = DataField.list(fields, "deps")?
+    assert deps.len() == 1
+    let dep = Data.tag(deps[0].clone(), "Dep", ["name", "source"])?
+    assert DataField.text(dep, "name")? == "csv"
+    let .Some(Data.Word { value }) = DataField.find(dep, "source") else { assert false; return }
+    assert value == "Blood"
+}
+
+test "data: reads flags, numbers, nested lists and a trailing comma" {
+    let d = ok("Lock { schema_version: 1, deps: [LockedDep { name: \"a\", caps: [.Fs, .Net,], test_only: true, }, ], }")
+    let fields = Data.tag(d, "Lock", ["schema_version", "deps"])?
+    let .Some(Data.Num { value }) = DataField.find(fields, "schema_version") else { assert false; return }
+    assert value == "1"
+    let deps = DataField.list(fields, "deps")?
+    let dep = Data.tag(deps[0].clone(), "LockedDep", ["name", "caps", "test_only"])?
+    assert DataField.flag(dep, "test_only")?
+    assert !DataField.flag(dep, "allow_ffi")?
+    let caps = DataField.list(dep, "caps")?
+    assert caps.len() == 2
+}
+
+test "data: skips line comments and doc comments" {
+    let d = ok("/// doc\nPackage { // trailing\n    name: \"x\" // note\n}\n// end")
+    let fields = Data.tag(d, "Package", ["name"])?
+    assert DataField.text(fields, "name")? == "x"
+}
+
+test "data: decodes the escapes it knows" {
+    let d = ok("T { a: \"q\\\"\\\\n\\n\\t\\0\" }")
+    let fields = Data.tag(d, "T", ["a"])?
+    assert DataField.text(fields, "a")? == "q\"\\n\n\t\0"
+}
+
+test "data: refuses an unknown field" {
+    let d = ok("T { name: \"x\", nmae: \"y\" }")
+    let refused = try { let _ = Data.tag(d.clone(), "T", ["name"])?; false } catch { DataError { .. } => true }
+    assert refused
+}
+
+test "data: refuses a duplicate field" {
+    fails_with("T { a: \"1\", a: \"2\" }", "appears twice")
+}
+
+test "data: refuses an interpolated string" {
+    fails_with("T { a: \"x$${y}\" }", "interpolated")
+    fails_with("T { a: \"$$y\" }", "interpolated")
+}
+
+test "data: refuses an escape it does not know instead of guessing" {
+    fails_with("T { a: \"\\q\" }", "unsupported escape")
+}
+
+test "data: refuses a wrong tag" {
+    let d = ok("Workspace { members: [] }")
+    try { let _ = Data.tag(d, "Package", ["members"])?; assert false } catch { DataError { what, .. } => { assert what.contains("expected 'Package'") } }
+}
+
+test "data: refuses text after the value and an unterminated string, with a line" {
+    fails_with("T { } T { }", "after the value")
+    fails_with("T { a: \"open", "unterminated")
+    fails_with("T {\n  a: \"open\n}", "control character")
+    let r: Option<DataError> = try { let _ = parse("T {\n a: \"x\"\n  b: }\n}")?; .None } catch { e => .Some(e) }
+    let .Some(e) = r else { assert false; return }
+    assert e.line == 3
+}
+
+test "data: a missing field fails and text_or falls back" {
+    let d = ok("T { a: \"1\" }")
+    let fields = Data.tag(d, "T", ["a", "b"])?
+    assert DataField.text_or(fields, "b", "fallback")? == "fallback"
+    assert DataField.text_or(fields, "a", "fallback")? == "1"
+    let refused = try { let _ = DataField.text(fields, "b")?; false } catch { DataError { .. } => true }
+    assert refused
+}
+
+priv fn pick_char(mut t: std.Tape, alphabet: str) -> str {
+    let i = t.pick(alphabet.len())
+    alphabet[i..i + 1].clone()
+}
+
+/// Any string made of characters that need no escape reads back byte for byte.
+test "data: a plain string round-trips" (seed: u64, mut random: std.Tape) {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:@#%^&*()+=<>?!|~`;,"
+    let n = random.pick(40)
+    let v: str = ""
+    for _ in 0..n { v.push(pick_char(mut random, alphabet)) }
+    let src = "T { a: \"${v}\", b: [\"${v}\"] }"
+    let d = parse(src)?
+    let fields = Data.tag(d, "T", ["a", "b"])?
+    assert DataField.text(fields, "a")? == v
+    assert DataField.strs(fields, "b")? == [v.clone()]
+}
+
+/// Arbitrary input either parses or fails with a position inside the text and a line
+/// number that counts from one. It never traps.
+test "data: arbitrary bytes parse or fail in range, never trap" (seed: u64, mut random: std.Tape) {
+    let alphabet: str = "abT{}[]\":,. "
+    alphabet.push("\\")
+    alphabet.push("/")
+    alphabet.push("\n")
+    alphabet.push("$-_019truefals")
+    let n = random.pick(60)
+    let s: str = ""
+    for _ in 0..n { s.push(pick_char(mut random, alphabet)) }
+    let outcome: Option<DataError> = try { let _ = parse(s.clone())?; .None } catch { e => .Some(e) }
+    if outcome is .Some(e) {
+        assert e.at <= s.len()
+        assert e.line >= 1 && e.line <= s.len() + 1
+        assert e.what.len() > 0
+    }
+}
+
+test "data: a dotted tag such as .Git { url, tag } carries fields" {
+    let d = ok("T { a: .Blood, b: .Git { url: \"u\", tag: \"v1\" }, c: [.Fs, .Path { path: \"p\" }] }")
+    let fields = Data.tag(d, "T", ["a", "b", "c"])?
+    let .Some(Data.Word { value }) = DataField.find(fields, "a") else { assert false; return }
+    assert value == "Blood"
+    let .Some(Data.Tag { name, fields: gf }) = DataField.find(fields, "b") else { assert false; return }
+    assert name == "Git" && DataField.text(gf, "tag")? == "v1"
+    let items = DataField.list(fields, "c")?
+    assert items.len() == 2 && items[1] is Data.Tag { name: "Path" }
+}
+
+test "data: list items may be separated only by newlines" {
+    let d = ok("T { a: [\n  \"x\"\n  \"y\"\n] }")
+    assert DataField.strs(Data.tag(d, "T", ["a"])?, "a")? == ["x", "y"]
+}
