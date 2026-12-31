@@ -1,0 +1,9 @@
+Package {
+    name: "tricks"
+    version: "0.1.0"
+    src: "src"
+    entry: "tricks.main"
+    deps: [
+        Dep { name: "hidden", source: .Blood, caps: [.Fs, .Net, .Db], allow_ffi: true }
+    ]
+}

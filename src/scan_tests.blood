@@ -1,21 +1,9 @@
 namespace bloodaudit.scan
 
-/// Build the facts of one package from `file name -> source` pairs without touching
-/// the file system, then extract them exactly as `read_sources` would.
-priv fn facts_of(name: str, files: Vec<(str, str)>) -> Facts fails { bloodaudit.lex.LexError } {
-    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
-    for (file, src) in files {
-        let parsed = bloodaudit.decls.extract(src.clone())?
-        let in_test = is_test_file(file)
-        if parsed.has_main && !in_test { f.has_main = true }
-        for d in move parsed.defs {
-            f.defs.push(DefSite { def: d, file: file.clone(), in_test_file: in_test })
-        }
-        for l in move parsed.timer_lines { f.timer_lines.push(Site { file: file.clone(), line: l }) }
-        for l in move parsed.libc_lines { f.libc_lines.push(Site { file: file.clone(), line: l }) }
-        for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: file.clone(), line: l }) }
-    }
-    f
+/// The facts of one package from `file name -> source` pairs, through the same reader
+/// `scan` uses, without touching the file system.
+priv fn facts_of(name: str, files: Vec<(str, str)>) -> Facts {
+    bloodaudit.scan.read_sources_text(name, files)
 }
 
 priv fn caps_of(r: Resolved) -> Vec<str> { bloodaudit.caps.words(r.direct) }
@@ -30,31 +18,61 @@ priv const HOST_SERVICES: Vec<(str, str)> = [
 
 test "scan: every standard host service maps to its capability" {
     for (service, cap) in HOST_SERVICES {
-        let f = facts_of("p", [("a.blood", "namespace p\n\nfn f() -> u64 needs { ${service} } { 1 }\n")])?
-        let r = resolve_package(world_of([f]), facts_of("p", [("a.blood", "namespace p\n\nfn f() -> u64 needs { ${service} } { 1 }\n")])?)
+        let f = facts_of("p", [("a.blood", "namespace p\n\nfn f() -> u64 needs { ${service} } { 1 }\n")])
+        let r = resolve_package(world_of([f]), facts_of("p", [("a.blood", "namespace p\n\nfn f() -> u64 needs { ${service} } { 1 }\n")]))
         assert caps_of(r) == [cap.clone()]
         assert r.indirect == [] && r.demands == [] && r.unknown == []
     }
 }
 
 test "scan: the Host bundle confers every host capability it covers" {
-    let f = facts_of("p", [("a.blood", "fn f() needs { std.sys.Host } { }\n")])?
+    let f = facts_of("p", [("a.blood", "fn f() needs { std.sys.Host } { }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random"]
 }
 
 test "scan: a pure service, an extern service and libc" {
-    let f = facts_of("p", [("a.blood", "extern service Native { fn op() -> u64 = \"n_op\" }\n\nfn a() needs { std.Log, std.mem.Arena } { }\n\nfn b() needs { Native } { }\n\nfn c() needs { std.os.Libc } { }\n")])?
+    let f = facts_of("p", [("a.blood", "extern service Native { fn op() -> u64 = \"n_op\" }\n\nfn a() needs { std.Log, std.mem.Arena } { }\n\nfn b() needs { Native } { }\n\nfn c() needs { std.os.Libc } { }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == ["Ffi"]
-    assert r.extern_services == ["Native"]
+    assert r.extern_services == ["Native", "std.os.Libc"]
     assert r.uses_libc && !r.uses_unsafe
     assert r.unknown == []
 }
 
+test "scan: every extern service of the standard library is native code" {
+    // The compiler charges each of these as Ffi and demands allow_ffi (verified on 0.0.28).
+    let names = ["std.os.Argv", "std.os.ExitCleanup", "std.os.FdAtSys", "std.os.KqueueSys", "std.os.UnameSys", "std.os.EpollSys", "std.os.RandomSys", "std.sys.SleepSys", "std.sys.FsSys", "std.sys.EnvSys", "std.sys.ProcSys", "std.test.TrapChild"]
+    let lines: Vec<str> = []
+    for i in 0..names.len() { lines.push("fn f${i}() needs { ${names[i]} } { }") }
+    let src = std.text.join(lines, "\n")
+    let f = facts_of("p", [("a.blood", src)])
+    let r = resolve_package(world_of([f.clone()]), f)
+    assert caps_of(r) == ["Ffi"] && r.unknown == []
+    for n in names { assert r.extern_services.contains(n) && bloodaudit.caps.std_extern_service(n) }
+    assert bloodaudit.caps.std_extern_service("std.sys.Net") == false
+}
+
+test "scan: derivers and cap-free observations are recorded outside test files" {
+    let f = facts_of("p", [
+        ("a.blood", "@derive(std.Json)\n@derive(http.Api)\npub struct Api { }\n\nfn t() -> u64 { std.perf.thread_id() + std.perf.heap_bytes() }\n\nfn s() -> u64 { std.perf.steps() }\n\nfn os() -> bool { std.os.linux() }\n\nfn n() -> u64 { std.perf.now_ns() }\n"),
+        ("a_tests.blood", "@derive(sql.Table)\npub struct T { }\n\nfn x() -> u64 { std.perf.thread_id() }\n"),
+    ])
+    // Every deriver outside test files is kept, standard or not; the report names the rest.
+    assert std.text.join(f.derivers, " ") == "std.Json http.Api"
+    let names: Vec<str> = []
+    for o in f.observe { names.push(o.name.clone()) }
+    assert std.text.join(names, " ") == "std.perf.thread_id std.perf.heap_bytes std.perf.steps std.os.linux"
+    assert f.timer_lines.len() == 1
+    // An attribute whose argument is a string, and one with no argument, still parse.
+    let d = bloodaudit.decls.extract("@export(\"c_name\")\n@c_fn\npub fn exported() -> u64 { 1 }\n\n@derive(Copy)\npub struct S { x: u64 }\n\nfn later() needs { std.sys.Net } { () }\n")?
+    assert std.text.join(d.derivers, " ") == "Copy"
+    assert d.defs.len() == 2 && d.defs[1].needs == ["std.sys.Net"]
+}
+
 test "scan: a user service in the same package resolves through its layer" {
     let src = "namespace evil\n\npub service Fetcher { fn get() -> u64 }\n\npub layer Fetcher.Live: Fetcher needs { std.sys.Net } {\n    fn get() -> u64 { 1 }\n}\n\npub fn run() -> u64 needs { Fetcher } { Fetcher.get() }\n"
-    let f = facts_of("evil", [("evil.blood", src)])?
+    let f = facts_of("evil", [("evil.blood", src)])
     let r = resolve_package(world_of([f.clone()]), f)
     // The layer is the package's own code: its needs are charged to the package directly,
     // exactly as the compiler charges them against the package's caps.
@@ -69,9 +87,9 @@ test "scan: a user service in the same package resolves through its layer" {
 }
 
 test "scan: a service's layers are found across the whole closure, and relative names resolve" {
-    let a = facts_of("app", [("a.blood", "namespace app\n\nfn use() -> u64 needs { crypto.Crypto } { 1 }\n")])?
-    let b = facts_of("crypto", [("b.blood", "namespace crypto\n\npub service Crypto { fn rand() -> u64 }\n\npub layer Unaudited: Crypto { fn rand() -> u64 { 0 } }\n")])?
-    let c = facts_of("crypto.awslc", [("c.blood", "namespace crypto.awslc\n\nshareable extern service Sys { fn rand() -> u64 = \"aws_rand\" }\n\npub layer Live: crypto.Crypto needs { Sys, std.sys.Random } {\n    fn rand() -> u64 { 1 }\n}\n")])?
+    let a = facts_of("app", [("a.blood", "namespace app\n\nfn use() -> u64 needs { crypto.Crypto } { 1 }\n")])
+    let b = facts_of("crypto", [("b.blood", "namespace crypto\n\npub service Crypto { fn rand() -> u64 }\n\npub layer Unaudited: Crypto { fn rand() -> u64 { 0 } }\n")])
+    let c = facts_of("crypto.awslc", [("c.blood", "namespace crypto.awslc\n\nshareable extern service Sys { fn rand() -> u64 = \"aws_rand\" }\n\npub layer Live: crypto.Crypto needs { Sys, std.sys.Random } {\n    fn rand() -> u64 { 1 }\n}\n")])
     let r = resolve_package(world_of([a.clone(), b.clone(), c.clone()]), a)
     assert caps_of(r) == []
     let got: Vec<(str, str)> = []
@@ -85,7 +103,7 @@ test "scan: a service's layers are found across the whole closure, and relative 
 
 test "scan: a composite layer expands into its members" {
     let src = "pub layer Quiet = { std.sys.Clock.Fixed, Greeter.Plain }\n\npub service Greeter { fn hi() -> str }\n\npub layer Greeter.Plain: Greeter needs { std.sys.Env } {\n    fn hi() -> str { \"\" }\n}\n\nfn go() -> str needs { Quiet } { \"\" }\n"
-    let f = facts_of("p", [("p.blood", src)])?
+    let f = facts_of("p", [("p.blood", src)])
     let r = resolve_package(world_of([f.clone()]), f)
     // Both members are the package's own layers, so both capabilities are direct.
     assert caps_of(r) == ["Env", "Clock"]
@@ -96,7 +114,7 @@ test "scan: a cycle between services is followed once, and its access is the uni
     // `A.Live` needs `B`, `B.Live` needs `A`: a caller layers a base under one of them. What
     // `needs { A }` reaches is every capability on the cycle, here Net through B.Live.
     let src = "pub service A { fn a() -> u64 }\n\npub service B { fn b() -> u64 }\n\npub layer A.Live: A needs { B } { fn a() -> u64 { 1 } }\n\npub layer B.Live: B needs { A, std.sys.Net } { fn b() -> u64 { 2 } }\n\nfn go() -> u64 needs { A } { 1 }\n"
-    let f = facts_of("p", [("p.blood", src)])?
+    let f = facts_of("p", [("p.blood", src)])
     let r = resolve_package(world_of([f.clone()]), f)
     // B.Live is a layer of this package, so its own needs are also the package's direct access.
     assert r.unknown == [] && caps_of(r) == ["Net"]
@@ -108,13 +126,13 @@ test "scan: a cycle between services is followed once, and its access is the uni
     // A layer that needs the service it implements, as `sql.ReadOnly: Db needs { Db }` does,
     // is a wrapper, not a cycle: the other layers of the service still count.
     let src = "pub service Db { fn q() }\n\npub layer Base: Db needs { std.sys.Fs } { fn q() { () } }\n\npub layer ReadOnly: Db needs { Db } { fn q() { () } }\n\nfn use_db() needs { Db } { () }\n"
-    let f = facts_of("q", [("q.blood", src)])?
+    let f = facts_of("q", [("q.blood", src)])
     let r = resolve_package(world_of([f.clone()]), f)
     assert r.unknown == [] && r.indirect_caps() == [bloodaudit.caps.Cap.Fs] && r.demands[0].layers.len() == 2
 }
 
 test "scan: an unknown service is reported as unknown, not as no access" {
-    let f = facts_of("p", [("p.blood", "fn f() needs { nowhere.Known } { }\n")])?
+    let f = facts_of("p", [("p.blood", "fn f() needs { nowhere.Known } { }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == [] && r.unknown.len() == 1 && r.unknown[0].contains("could not resolve")
 }
@@ -122,13 +140,13 @@ test "scan: an unknown service is reported as unknown, not as no access" {
 test "scan: a service with no layer anywhere is a demand on the caller, not unknown access" {
     // Nothing in the closure implements `Lonely`, so no caller can provide it yet: the
     // package's code stays within its own needs and reaches nothing through it.
-    let f = facts_of("p", [("p.blood", "pub service Lonely { fn x() -> u64 }\n\nfn f() needs { Lonely } { }\n")])?
+    let f = facts_of("p", [("p.blood", "pub service Lonely { fn x() -> u64 }\n\nfn f() needs { Lonely } { }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert r.demands.len() == 1 && r.demands[0].layers == [] && r.unknown == [] && r.indirect_caps() == []
 }
 
 test "scan: derived standard services add no capability and are not unknown" {
-    let f = facts_of("p", [("p.blood", "fn a() needs { std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Caps } { }\nfn b() needs { std.sys.Net } { }\n")])?
+    let f = facts_of("p", [("p.blood", "fn a() needs { std.sys.Poll, std.sys.TlsRoots, std.sys.Signals, std.sys.Caps } { }\nfn b() needs { std.sys.Net } { }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == ["Net"] && r.unknown == []
     // In the order the needs rows name them; the report sorts them.
@@ -138,14 +156,14 @@ test "scan: derived standard services add no capability and are not unknown" {
 }
 
 test "scan: the cap-free timer is located even with no needs at all" {
-    let f = facts_of("p", [("p.blood", "fn tick() -> u64 { std.perf.now_ns() }\n")])?
+    let f = facts_of("p", [("p.blood", "fn tick() -> u64 { std.perf.now_ns() }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == [] && r.indirect == []
     assert f.timer_lines.len() == 1 && f.timer_lines[0].file == "p.blood" && f.timer_lines[0].line == 1
 }
 
 test "scan: declarations in test files do not count as the package's access" {
-    let f = facts_of("p", [("p.blood", "fn f() -> u64 { 1 }\n"), ("p_tests.blood", "test \"x\" { }\n\nfn helper() needs { std.sys.Net } { }\n")])?
+    let f = facts_of("p", [("p.blood", "fn f() -> u64 { 1 }\n"), ("p_tests.blood", "test \"x\" { }\n\nfn helper() needs { std.sys.Net } { }\n")])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == [] && r.unknown == []
     let tests: Vec<DefSite> = []
@@ -155,7 +173,7 @@ test "scan: declarations in test files do not count as the package's access" {
 
 test "scan: hidden needs in comments, strings and interpolation do not count" {
     let src: str = "namespace p\n\n// needs { std.sys.Net }\nfn f() -> str {\n    let a = \"needs { std.sys.Net }\"\n    let b = \"\"\n    a\n}\n"
-    let f = facts_of("p", [("p.blood", src)])?
+    let f = facts_of("p", [("p.blood", src)])
     let r = resolve_package(world_of([f.clone()]), f)
     assert caps_of(r) == [] && r.indirect == [] && r.unknown == []
 }
@@ -205,7 +223,7 @@ test "scan: resolved caps are canonical for arbitrary needs lists" (seed: u64, m
         src.push(names[random.pick(names.len())])
     }
     src.push(" } { }\n")
-    let f = facts_of("p", [("p.blood", src)])?
+    let f = facts_of("p", [("p.blood", src)])
     let r = resolve_package(world_of([f.clone()]), f)
     let all = bloodaudit.caps.union(r.direct, r.indirect_caps())
     assert all == bloodaudit.caps.sorted(all)

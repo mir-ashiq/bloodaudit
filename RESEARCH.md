@@ -105,10 +105,33 @@ environment" and "raw filesystem operations require std.os.Libc".
 
 `std.perf.now_ns()` is an `@intrinsic` with no `needs`. An external package granted
 `caps: []` compiled and ran it (`t=523586879497`). Other host-observing intrinsics
-without a capability are `std.perf.thread_id`, `std.perf.heap_allocs`, `std.os.target`
-and `std.os.target_os`. So a dependency with no capabilities can still read a
-high-resolution timer. `dbg` needs no `.Stdio` but is refused in external packages
-(`dbg_in_external`).
+without a capability are `std.perf.thread_id`, `std.perf.heap_allocs`,
+`std.perf.heap_bytes`, `std.perf.steps`, `std.os.target`, `std.os.target_os` and
+`std.os.linux`. So a dependency with no capabilities can still read a
+high-resolution timer, and the step counter is a clock of its own. `dbg` needs no
+`.Stdio` but is refused in external packages (`dbg_in_external`).
+
+### More of what the compiler enforces (verified live, 0.0.28)
+
+Each row was a package given to `blood check` as a git-backed external dependency.
+
+| Attempt | The compiler's answer |
+|---|---|
+| A closure with `needs { std.sys.Net }` inside a function with no row | refused; the need is charged to the enclosing function, so the row is on the function |
+| `needs { std.sys.Net.Live }` (a concrete layer) | refused: a `needs` row names a service, never a layer |
+| `fn f() { provide { std.sys.Net.Live } { .. } }` with no row | refused (`service_wiring`) until `needs { std.sys.Net }` is on `f` |
+| A trait impl method with `needs { .. }` | refused: "traits are strictly pure — use a service and layer" |
+| A service operation with `needs { .. }` | refused |
+| `needs { std.os.Argv }` in a package with `caps: []` | refused like any capability; with `.Argv`'s cap absent from `caps` it is charged as `Ffi` and needs `allow_ffi` |
+| The entry `main` of a fetched package doing `provide { std.sys.Net.Live } { .. }` | refused: "a fetched package uses the service its caller installed: only the project itself may wire `std.sys.Net.Live`" |
+| A public function of a package calling its own `main` | refused: "`main` is a program root: calling it would reach the platform only a root may hold" |
+| A fetched package whose manifest says `caps: [.Net, .Fs]` under a grant of `[.Net]` | `blood pkg lock`: `CapEscalation: Fs in e10dep`, "authority approval required (no files modified)" |
+| A fetched package whose manifest says `trust: .Std` | read in the source: `locked_cache.blood` sets `manifest.trust = User` for every external package |
+
+The extern services of the standard library, each charged as `Ffi`: `std.os.Libc`,
+`std.os.Argv`, `std.os.ExitCleanup`, `std.os.FdAtSys`, `std.os.KqueueSys`,
+`std.os.UnameSys`, `std.os.EpollSys`, `std.os.RandomSys`, `std.sys.SleepSys`,
+`std.sys.FsSys`, `std.sys.EnvSys`, `std.sys.ProcSys`, `std.test.TrapChild`.
 
 ### Escape routes and limits of the effect system
 
@@ -119,7 +142,7 @@ high-resolution timer. `dbg` needs no `.Stdio` but is refused in external packag
 | `@export` / `@c_fn` callbacks, `allow_callbacks` | Native code calls back into Blood. |
 | `@indirect fn` | Calls a function pointer; needs `std.Unsafe` for an extern target. |
 | Caller-passed callbacks and layers | Authority comes from the caller, not from `caps`. |
-| `@derive` and `std.meta` | Generate code at compile time; the generated bodies' `needs` are not in the source text. |
+| `@derive` and `std.meta` | Generate code at compile time; the generated bodies' `needs` are not in the source text. A source reader can list the derivers a package applies and withhold any "unused grant" claim when one is from outside the standard library. |
 | `std.perf.now_ns` and friends | Host observation with no capability. |
 | Ownership checker gaps | SECURITY.md: it "still accepts some unsafe programs". Out of scope for any source tool. |
 | Compiler on untrusted source | Crashes are in the security policy's scope, so untrusted input is expected to be handled, but memory safety of the compiler itself is pre-alpha. |
@@ -265,6 +288,10 @@ Each was confirmed against the compiler's own data (`blood --json pkg info`,
 - **Services with no layer.** `http` declares `App`, `ClientStubCtrl` and others that
   only a caller implements. They are demands; a dependency reaches nothing through
   them until a layer exists, and that layer is then read like any other source.
+- **Third-party derivers in real packages.** `@derive(http.Route)`, `@derive(sql.Table)`
+  and `@derive(cli.Command)` emit declarations whose `needs` are checked against the
+  grant but are invisible to a source reader. bloodaudit lists such derivers per
+  package and makes no "granted but unused" claim for a package that uses one.
 - **What `blood pkg search` publishes.** Each package's capability profile
   (`bsqlite [Clock, Fs, Random, Stdio]`, `tls.awslc [Fs, Random, ffi]`) is the grant
   `pkg add` requires, not what the code uses: `quic` is granted `.Fs` but no non-test

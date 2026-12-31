@@ -8,5 +8,6 @@ Package {
         Dep { name: "native", source: .Blood, caps: [.Net], allow_ffi: true }
         Dep { name: "tick", source: .Blood, caps: [] }
         Dep { name: "sneaky", source: .Blood, caps: [.Net] }
+        Dep { name: "climber", source: .Blood, caps: [.Net] }
     ]
 }

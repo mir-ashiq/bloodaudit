@@ -49,6 +49,12 @@ pub struct FileDecls {
     pub libc_lines: Vec<u64>,
     /// Lines that use `std.Unsafe`.
     pub unsafe_lines: Vec<u64>,
+    /// Derivers the file uses: `@derive(http.Api)` gives `http.Api`.
+    pub derivers: Vec<str>,
+    /// Calls of host-observing functions that need no capability, other than the
+    /// timer, as `(function, line)`: `std.perf.thread_id`, `std.perf.heap_allocs`,
+    /// `std.perf.heap_bytes`, `std.perf.steps`, `std.os.target_os`, `std.os.linux`.
+    pub observe: Vec<(str, u64)>,
 }
 
 priv struct Cursor { toks: Vec<bloodaudit.lex.Tok>, i: u64 = 0 }
@@ -110,7 +116,8 @@ priv fn Cursor.generics(mut c: Cursor) {
 /// Skip a balanced bracket group of any kind, nested groups included. The cursor sits
 /// on the opener and ends after its closer.
 priv fn Cursor.group(mut c: Cursor) -> () fails { bloodaudit.lex.LexError } {
-    if !c.ident_at(0) && !is_open(c.toks[c.i]) { fail c.fail("expected an opening bracket") }
+    // The cursor must sit on an opener: an identifier here is a caller's mistake.
+    if c.ident_at(0) || !is_open(c.toks[c.i]) { fail c.fail("expected an opening bracket") }
     let open = c.toks[c.i].text
     let close = closer_of(open)
     let depth: u64 = 0
@@ -119,7 +126,8 @@ priv fn Cursor.group(mut c: Cursor) -> () fails { bloodaudit.lex.LexError } {
         if t.ident { c.i += 1; continue }
         if t.text == open { depth += 1; c.i += 1; continue }
         if t.text == close {
-            depth -= 1
+            // The opener was counted on entry only when the cursor sat on it; never below zero.
+            if depth > 0 { depth -= 1 }
             c.i += 1
             if depth == 0 { return }
             continue
@@ -208,12 +216,13 @@ priv fn split_name(move dotted: str, ns: str) -> (str, str) {
 /// Walk a function body and collect call sites, `provide { .. }` blocks, and the
 /// lines of host-touching names. The cursor sits on the body's `{` and ends after its
 /// matching `}`. Every bracket kind is tracked so a `}` inside a `(` never ends the body.
-priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u64>, Vec<u64>) fails { bloodaudit.lex.LexError } {
+priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u64>, Vec<u64>, Vec<(str, u64)>) fails { bloodaudit.lex.LexError } {
     let calls: Vec<Call> = []
     let provides: Vec<Vec<str>> = []
     let timer: Vec<u64> = []
     let libc: Vec<u64> = []
     let unsafe_uses: Vec<u64> = []
+    let observe: Vec<(str, u64)> = []
     c.i += 1
     let depth: u64 = 1
     while c.i < c.toks.len() {
@@ -224,7 +233,7 @@ priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u
                 // Every closer balances its own opener; only the body's `}` can end it.
                 depth -= 1
                 c.i += 1
-                if depth == 0 { return (calls, provides, timer, libc, unsafe_uses) }
+                if depth == 0 { return (calls, provides, timer, libc, unsafe_uses, observe) }
                 continue
             }
             c.i += 1
@@ -258,8 +267,16 @@ priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u
         if name == "std.perf.now_ns" { timer.push(t.line) }
         if name.starts_with("std.os.Libc") { libc.push(t.line) }
         if name == "std.Unsafe" || name.starts_with("std.Unsafe.") { unsafe_uses.push(t.line) }
+        if is_observation(name) { observe.push((name, t.line)) }
     }
     fail c.fail("unbalanced function body")
+}
+
+/// Whether `name` is a standard function that observes the host without needing a
+/// capability: the thread id, allocation counters, a step counter, the platform.
+priv fn is_observation(name: str) -> bool {
+    name == "std.perf.thread_id" || name == "std.perf.heap_allocs" || name == "std.perf.heap_bytes" || name == "std.perf.steps"
+        || name == "std.os.target_os" || name == "std.os.linux"
 }
 
 /// Skip forward to the next `{` at this level, over `(..)`, `[..]` and `<..>`.
@@ -297,6 +314,8 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
     let libc: Vec<u64> = []
     let unsafe_uses: Vec<u64> = []
     let attrs: Vec<str> = []
+    let derivers: Vec<str> = []
+    let observe: Vec<(str, u64)> = []
     let ns: str = ""
     let depth: u64 = 0
     let stack: Vec<Container> = []
@@ -315,8 +334,18 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
                 c.i += 1
             } else if t.text == "@" && at_decl && c.ident_at(1) {
                 attrs.push(c.toks[c.i + 1].text.clone())
+                let is_derive = attrs[attrs.len() - 1] == "derive" || attrs[attrs.len() - 1] == "deriver"
                 c.i += 2
-                if c.is_punct("(") { c.group()? }
+                if c.is_punct("(") {
+                    // `@derive(http.Api)`: the deriver's name, as written.
+                    if is_derive {
+                        let open = c.i
+                        c.i += 1
+                        if c.ident_at(0) { derivers.push(c.dotted()?) }
+                        c.i = open
+                    }
+                    c.group()?
+                }
             } else { c.i += 1 }
             continue
         }
@@ -466,10 +495,11 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
                 is_pub = false
                 continue
             }
-            let (calls, provides, t_lines, l_lines, u_lines) = c.body()?
+            let (calls, provides, t_lines, l_lines, u_lines, o_lines) = c.body()?
             for l in move t_lines { timer.push(l) }
             for l in move l_lines { libc.push(l) }
             for l in move u_lines { unsafe_uses.push(l) }
+            for o in move o_lines { observe.push(o) }
             if kind is DefKind.Fn && (name == "main" || name.ends_with(".main")) { has_main = true }
             defs.push(Def { kind, name, ns: dns, target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls, provides })
             attrs = []
@@ -478,7 +508,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
         }
         c.i += 1
     }
-    FileDecls { defs, has_main, timer_lines: timer, libc_lines: libc, unsafe_lines: unsafe_uses }
+    FileDecls { defs, has_main, timer_lines: timer, libc_lines: libc, unsafe_lines: unsafe_uses, derivers, observe }
 }
 
 /// Whether token `k` places ahead is the punctuation `text`; `k` is an absolute index.

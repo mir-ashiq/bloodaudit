@@ -1,0 +1,6 @@
+Package {
+    name: "hidden"
+    version: "1.0.0"
+    src: "src"
+    caps: [.Fs, .Net]
+}

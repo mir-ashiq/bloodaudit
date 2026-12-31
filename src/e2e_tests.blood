@@ -75,7 +75,7 @@ test "e2e: every capability, native code and the timer are reported for kitchen"
         assert words(all.declared.caps) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler", "Ffi"]
         assert all.beyond_grant == [] && all.granted.allow_ffi
         match all.ffi.clone() {
-            .Some(f) => assert f.uses_libc && !f.uses_unsafe && f.extern_services == [],
+            .Some(f) => assert f.uses_libc && !f.uses_unsafe && f.extern_services == ["std.os.Libc"],
             .None => assert false
         }
         let native = pkg(r, "native")
@@ -87,9 +87,17 @@ test "e2e: every capability, native code and the timer are reported for kitchen"
             .None => assert false
         }
         let tick = pkg(r, "tick")
-        assert tick.implicit == ["timer"] && tick.declared.caps == []
+        // now_ns is the timer; heap_allocs is a cap-free allocation counter.
+        assert tick.implicit == ["heap_counters", "timer"] && tick.declared.caps == []
         let sneaky = pkg(r, "sneaky")
-        assert words(sneaky.beyond_grant) == ["Fs"] && r.problems.len() == 1 && r.problems[0].starts_with("sneaky:")
+        assert words(sneaky.beyond_grant) == ["Fs"]
+        // A manifest that claims more than the grant is the same finding with no needs row.
+        let climber = pkg(r, "climber")
+        assert words(climber.beyond_grant) == ["Fs"] && climber.declared.caps == []
+        let notes = std.text.join(climber.notes, "\n")
+        assert notes.contains("package.blood claims .Fs beyond its grant") && notes.contains("CapEscalation")
+        let problems = std.text.join(r.problems, "\n")
+        assert r.problems.len() == 2 && problems.contains("sneaky:") && problems.contains("climber:")
         assert native.beyond_grant == []
     }
 }
@@ -325,5 +333,48 @@ test "e2e: output is deterministic and carries no absolute path" {
         let (_, pretty, _) = cli(["why", "netprobe", "Net", "--json", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
         assert pretty.starts_with("{\n  \"schema\": 1,") && pretty.ends_with("}\n")
         let _ = std.json.decode<bloodaudit.why.WhyOut>(pretty)?
+    }
+}
+
+test "e2e: every way of hiding access is visible in the report" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let (code, out, _) = cli(["scan", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        assert code == EXIT_OK
+        // The closure's need sits on its enclosing function, the system layer has its row,
+        // and the standard library's extern services are native code.
+        assert out.contains(".Net .Db .Ffi") && out.contains("needs std.os.Argv, a native service of the standard library")
+        // Every cap-free observation is listed with the call that makes it.
+        for w in ["thread_id", "heap_counters", "step_counter", "platform"] { assert out.contains(w) }
+        assert out.contains("heap_counters: reads allocation counters with std.perf.heap_allocs or std.perf.heap_bytes")
+        assert out.contains("step_counter: reads a step counter with std.perf.steps")
+        // A third-party deriver is named, and nothing claims that a grant is unused.
+        assert out.contains("code generation from http.Api") && out.contains("unused") == false
+        // The user's own entry point is not a finding.
+        assert out.contains("has a main") == false && out.contains("No dependency declares access beyond its grant.")
+        let (_, json, _) = cli(["scan", "--json", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        let r = std.json.decode<bloodaudit.report.Report>(json)?
+        let h = pkg(r, "hidden")
+        assert words(h.declared.caps) == ["Net", "Db", "Ffi"] && h.beyond_grant == [] && h.over_granted == []
+        assert h.implicit == ["heap_counters", "platform", "step_counter", "thread_id"] && h.derivers == ["http.Api"]
+        match h.ffi.clone() { .Some(f) => assert f.extern_services == ["std.os.Argv"], .None => assert h.ffi is .Some(_) }
+        let notes = std.text.join(h.notes, "\n")
+        assert notes.contains("code generation from http.Api") && notes.contains("has a main") == false
+        // `why` answers for every implicit name the table shows.
+        let (code, out, _) = cli(["why", "hidden", "step_counter", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        assert code == EXIT_FINDINGS && out.contains("FOUND [implicit]") && out.contains("std.perf.steps -> step_counter")
+        let (code, out, _) = cli(["why", "hidden", "thread_id", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        assert code == EXIT_FINDINGS && out.contains("std.perf.thread_id -> thread_id")
+        let (code, out, _) = cli(["why", "hidden", "platform", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        assert code == EXIT_FINDINGS && out.contains("std.os.linux -> platform")
+        let (code, _, _) = cli(["why", "hidden", "bogus", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        assert code == EXIT_USAGE
+        // A policy without a timer refuses the counters too: each can serve as a coarse
+        // clock. The platform is a constant of the binary and never a violation.
+        let (code, json, _) = cli(["check", "--policy", "fixtures/policies/safe-to-deploy.blood", "--json", "--cache", "fixtures/cache", "fixtures/apps/tricks"])?
+        assert code == EXIT_FINDINGS
+        let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
+        let rules = ["${v.package}:${v.rule}" for v in c.violations.clone()]
+        assert rules.contains("hidden:ffi_not_allowed") && rules.contains("hidden:cap_not_allowed") && rules.contains("hidden:timer_not_allowed")
+        assert c.violations.len() == 5
     }
 }

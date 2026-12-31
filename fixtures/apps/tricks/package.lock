@@ -1,0 +1,15 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "hidden"
+      url: "https://example.invalid/hidden.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:1e76dd1f36ab37a61a6d0ece79bee9a6d8b6a0edf71b5d3a19ca0c21b81a2c23"
+      path: "pkg/hidden"
+      caps: [.Fs, .Net, .Db]
+      allow_ffi: true
+    }
+  ]
+}

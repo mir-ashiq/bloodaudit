@@ -61,8 +61,9 @@ live (`BLOOD_PKG_CACHE`, else `~/.cache/blood/v1/pkgs`); a dependency whose sour
 not there is reported `UNKNOWN`, never as safe.
 
 `CAPABILITY` is one of `Fs Net Process Env Stdio Tty Clock Random Db Scheduler`, `ffi`
-(native code) or `timer` (`std.perf.now_ns`, which the compiler accepts with no
-capability at all).
+(native code), `timer` (`std.perf.now_ns`) or another observation a scan lists as
+implicit: `thread_id`, `heap_counters`, `step_counter`, `platform`. The compiler accepts
+those calls with no capability at all, so no grant shows them.
 
 ### Exit codes
 
@@ -101,7 +102,7 @@ so a misspelling cannot weaken it. See `examples/`.
 Audit {
     max_caps: [.Clock]              // what any dependency may hold
     allow_ffi: false                 // native code
-    allow_timer: false               // std.perf.now_ns
+    allow_timer: false               // std.perf.now_ns and the thread-id, allocation and step counters
     allow_unlimited: false           // local packages without caps
     fail_on_unknown: true            // exit 4 when a package could not be analyzed
     include_tests: false             // judge test-only dependencies too
@@ -111,7 +112,8 @@ Audit {
 
 Rules: `cap_not_allowed`, `ffi_not_allowed`, `callbacks_not_allowed`,
 `timer_not_allowed`, `unlimited_not_allowed`. The audited package and workspace members
-are your own code and are never judged.
+are your own code and are never judged. `timer_not_allowed` covers every counter that can
+serve as a coarse clock; the platform is a constant of the binary and never violates.
 
 ### JSON
 
@@ -124,20 +126,56 @@ environment value appears, so two runs on the same project produce the same byte
 
 **Detects:** host capabilities a dependency's code requires (`std.sys.Fs`, `Net`,
 `Process`, `Env`, `Stdio`, `Tty`, `Clock`, `Random`, `Db`, `std.tasks.Tasks`), the
-`std.sys.Host` bundle, `std.os.Libc` and `std.Unsafe`, `extern service` declarations,
-`ffi:` blocks with their symbols, C sources, libraries and archives, native callbacks a
-grant allows, the cap-free timer, access through a service the dependency asks its
-caller to provide (resolved through every layer of that service in the whole dependency
-closure), packages that declare more than they are granted (which the compiler refuses),
-and packages that could not be analyzed.
+`std.sys.Host` bundle, `std.os.Libc`, `std.Unsafe` and every other extern service of the
+standard library (`std.os.Argv`, `std.sys.ProcSys`, ...), all of which the compiler
+charges as native code; `extern service` declarations of the package itself; `ffi:`
+blocks with their symbols, C sources, libraries and archives; native callbacks a grant
+allows; a manifest that claims more than its grant; the observations that need no
+capability (the clock, the thread id, allocation and step counters, the platform); the
+derivers a package applies, named in the report; access through a service the dependency
+asks its caller to provide, resolved through every layer of that service in the whole
+dependency closure; packages that declare more than they are granted (which the compiler
+refuses); and packages that could not be analyzed.
 
-**Cannot detect:** what native code does; capabilities used only through code generation
-or macros; access through a service no layer in the closure implements (reported as a
-*demand*, with no capability); a dependency whose sources were never fetched; what
-happens at runtime inside the layers *you* write, except that their `needs` are read
-like any other source; timing or side channels; or anything in a package whose files
-bloodaudit cannot read, which is why those packages are `UNKNOWN`. The call paths in
-`why` are matched by name and are an upper bound.
+**Ways of hiding access that do not work.** Each was written against the 0.0.28 compiler
+and is kept as a fixture (`fixtures/apps/tricks`):
+
+- a closure that needs a capability: the compiler charges it to the enclosing function,
+  whose `needs` row bloodaudit reads;
+- a trait or a generic function: the compiler refuses `needs` on an impl method and on a
+  service operation, so a dependency reaches a capability only through its own rows or
+  through a service, and bloodaudit follows both;
+- providing a system layer inside the package (`provide { std.sys.Net.Live }`): refused
+  without a `needs` row for that system service, and refused outright in the entry point
+  of a fetched package;
+- a standard-library extern service other than `Libc`: charged as native code, so it
+  needs `allow_ffi`, and reported by name;
+- a manifest that claims a wider `caps` than the grant: the compiler refuses to lock
+  the project (`CapEscalation`), and bloodaudit reports it the same way.
+
+**Cannot detect:** what native code does; what a deriver generates (the deriver is named,
+and for one outside the standard library bloodaudit withholds its "granted but unused"
+claim, because generated code may use a grant without a `needs` row); access through a
+service no layer in the closure implements (reported as a *demand*, with no capability);
+a dependency whose sources were never fetched; what happens at runtime inside the layers
+*you* write, except that their `needs` are read like any other source; a dependency that
+you run as a program of its own (its entry point can use its grant without a `needs`
+row; such packages are marked `main`); timing or side channels; or anything in a package
+whose files bloodaudit cannot read, which is why those packages are `UNKNOWN`. The call
+paths in `why` are matched by name and are an upper bound.
+
+**Verified against Blood 0.0.28 only.** Every rule bloodaudit applies was established by
+running that compiler and reading its `pkg.sig`: which service is charged as which
+capability, that a closure's need is charged to its enclosing function, that an extern
+service needs `allow_ffi`, that a fetched package's manifest cannot widen its grant.
+Another version may change any of them, and bloodaudit cannot tell, because it never
+runs the compiler. When a project pins another `toolchain`, `scan` says so under the pin.
+
+**Tested on Linux x86_64 only.** Windows and macOS are untested (path handling and the
+default cache location `~/.cache/blood/v1/pkgs` assume POSIX paths). Dependencies
+fetched from git are read like any other package once they are in the cache, but the
+test suite fetches none. bloodaudit does not re-verify that the files under the package
+cache match the lock's `hash`.
 
 `DESIGN.md` has the full threat model and the list with reasons.
 
@@ -156,7 +194,9 @@ The last two scripts run `blood` on a real project to confirm that bloodaudit re
 what the compiler reads; bloodaudit itself never does. On the 16 first-party packages
 of the test project both report zero differences.
 
-`fixtures/README.md` lists every fixture and what bloodaudit must report for it.
+`fixtures/README.md` lists every fixture and what bloodaudit must report for it,
+including `fixtures/apps/tricks`, a dependency that tries every way of hiding access
+the compiler accepts.
 
 ## License
 

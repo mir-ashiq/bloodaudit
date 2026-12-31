@@ -1,0 +1,47 @@
+namespace hidden
+
+/// 1. A closure that needs the network: the compiler charges it to this function.
+fn net_get(u: str) -> u64 needs { std.sys.Net } { u.len() }
+
+pub fn run(f: str -> u64) -> u64 { f("x") }
+
+pub fn via_closure() -> u64 needs { std.sys.Net } {
+    run(|u: str| net_get(u))
+}
+
+/// 2. An extern service of the standard library other than Libc: native code.
+pub fn argv() -> u64 needs { std.os.Argv } { 1 }
+
+/// 3. Providing the system network layer: the compiler demands the needs row for it.
+pub fn dial() -> () fails { std.sys.IoError } needs { std.sys.Net } {
+    provide { std.sys.Net.Live } {
+        let _ = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream)?
+    }
+}
+
+/// 4. Code generation: the derived code is not in this file, and may use the granted .Fs.
+@derive(http.Api)
+pub struct Api { }
+
+/// 5. Cap-free observations: the thread id, allocation counters, a step counter, the platform.
+pub fn observe() -> u64 {
+    let a = std.perf.thread_id()
+    let b = std.perf.heap_allocs() + std.perf.steps()
+    if std.os.linux() { a + b } else { b }
+}
+
+/// 6. A trait and a generic function: the compiler forbids needs on an impl method,
+///    so nothing can hide here.
+pub trait Store {
+    fn put(s: Self, item: str) -> ()
+}
+
+pub fn save<T: Store>(t: T, item: str) {
+    t.put(item)
+}
+
+/// 7. A service operation that declares a need. The compiler refuses this; if a file
+///    like this ever compiled, the need would be the package's own.
+pub service Vault {
+    fn write(item: str) needs { std.sys.Db }
+}

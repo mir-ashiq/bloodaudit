@@ -103,6 +103,16 @@ pub fn derived_bases(name: str) -> Option<Vec<Cap>> {
     else { .None }
 }
 
+/// The standard library's `extern` services. The compiler charges each of them as
+/// `Ffi`, exactly as it charges an `extern service` a package declares itself, and
+/// requires `allow_ffi` for it (verified against 0.0.28 for every one).
+pub fn std_extern_service(name: str) -> bool {
+    name == "std.os.Libc" || name == "std.os.Argv" || name == "std.os.ExitCleanup" || name == "std.os.FdAtSys"
+        || name == "std.os.KqueueSys" || name == "std.os.UnameSys" || name == "std.os.EpollSys" || name == "std.os.RandomSys"
+        || name == "std.sys.SleepSys" || name == "std.sys.FsSys" || name == "std.sys.EnvSys" || name == "std.sys.ProcSys"
+        || name == "std.test.TrapChild"
+}
+
 pub fn std_service_is_pure(name: str) -> bool {
     name == "std.Log" || name == "std.mem.Arena" || name == "std.sys.MemFs" || name == "std.sys.SimFs" || name == "std.sys.SimNet"
         || name == "std.sim.SimClock" || name == "std.sim.NetEnv"

@@ -42,5 +42,15 @@ Lock {
       path: "pkg/sneaky"
       caps: [.Net]
     }
+    LockedDep {
+      name: "climber"
+      url: "https://example.invalid/climber.git"
+      version: "1.0.0"
+      ref: "refs/tags/v1.0.0"
+      commit: "0000000000000000000000000000000000000000"
+      hash: "blake3:6398e67dfd4dddda4ae6e168a69674f6ab0ca5f11720be1bf500374a1f44b2c5"
+      path: "pkg/climber"
+      caps: [.Net]
+    }
   ]
 }

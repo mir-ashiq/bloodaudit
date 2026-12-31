@@ -15,6 +15,10 @@ namespace bloodaudit
 
 pub const VERSION: str = "0.1.0"
 
+/// The only compiler version bloodaudit's rules were established against. Another
+/// version may charge a service differently, and nothing here runs the compiler to find out.
+pub const VERIFIED_TOOLCHAIN: str = "0.0.28"
+
 pub enum Command {
     Scan { path: str, json: bool, cache: str },
     Why { package: str, capability: str, path: str, json: bool, cache: str },
@@ -54,7 +58,8 @@ COMMANDS:
     check   Fail when a dependency exceeds the policy file.
 
 CAPABILITY is one of Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler,
-ffi (native code) or timer (std.perf.now_ns, which needs no capability).
+ffi (native code), timer (std.perf.now_ns) or one of the other cap-free observations a
+scan lists as implicit: thread_id, heap_counters, step_counter, platform.
 
 PATH is the project directory holding package.blood (default: the current directory).
 --cache DIR overrides where fetched packages are looked up (default: BLOOD_PKG_CACHE,
@@ -214,7 +219,7 @@ pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
         Command.Why { package, capability, path, json, cache } => {
             let dir = project_dir(path)
             match bloodaudit.why.parse_target(capability) {
-                .None => fail CliError { code: EXIT_USAGE, message: "unknown capability '${capability}'; expected Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler, ffi or timer" },
+                .None => fail CliError { code: EXIT_USAGE, message: "unknown capability '${capability}'; expected Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler, ffi, timer, thread_id, heap_counters, step_counter or platform" },
                 .Some(t) => {
                     let p = load_project(dir, cache)?
                     let node = match p.find(package) {
@@ -284,7 +289,7 @@ fn facts_of(facts: Vec<bloodaudit.scan.Facts>, name: str) -> bloodaudit.scan.Fac
     for f in facts {
         if f.name == name { return f.clone() }
     }
-    bloodaudit.scan.Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: ["internal: facts missing"], files: 0 }
+    bloodaudit.scan.Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], derivers: [], observe: [], unknown: ["internal: facts missing"], files: 0 }
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {

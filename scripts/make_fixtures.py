@@ -113,7 +113,7 @@ Run a fixture from the project root:
 | `netprobe 0.1.0` | `fetch` needs `std.sys.Net`; the words `needs { std.sys.Fs }`, `Process`, `Env`, `Random`, `Db`, `Tty`, `Clock` appear only in a doc comment, a line comment, a plain string, a raw string `r#".."#`, a block string, an interpolated string and a C string; a char literal `'{'` | declared `.Net` only, nothing else |
 | `netprobe 0.2.0` | adds `fetch_cached` needing `Net` and `Fs`, and a `std.perf.now_ns()` call | declared `.Net .Fs`, implicit `timer` |
 | `quiet 1.0.0` | pure functions; `quiet_tests.blood` holds `needs { std.sys.Net }` | declared nothing; `in_tests: [.Net]` |
-| `tick 1.0.0` | `std.perf.now_ns()` and `std.perf.heap_allocs()`, no `needs` at all | declared nothing, implicit `timer` |
+| `tick 1.0.0` | `std.perf.now_ns()` and `std.perf.heap_allocs()`, no `needs` at all | declared nothing, implicit `timer` and `heap_counters` |
 | `native 1.0.0` | `ffi: Ffi { symbols, linux: Link { c_sources, libs }, archives }` and an `extern service` | `ffi` with the symbols, sources, libs, archive URL and the extern service |
 | `relay 1.0.0` | a `service Store`, an in-memory layer, and `save`/`load` that need `Store` | declared nothing by itself; indirect `.Fs` through the app's `Disk` layer |
 | `beyond 1.0.0` | `dial` needs `std.sys.Net` | with a grant of `.Fs` only: `beyond_grant: [.Net]` |
@@ -121,7 +121,9 @@ Run a fixture from the project root:
 | `hosts 1.0.0` | one function needing `std.sys.Host` | the eight host capabilities |
 | `allcaps 1.0.0` | one function per capability word, plus `std.sys.Dns`, `std.sys.Unix`, `std.sys.Threads`, `std.os.Libc` | ten capabilities plus `Ffi` |
 | `composite 1.0.0` | `layer Both = { Timed, Config }` and a function needing `Both` | declared `.Clock .Env` |
-| `sneaky 1.0.0` | declares `Fs` and `Net`; the app grants `.Net` | `beyond_grant: [.Fs]`, so `scan` exits 1 |
+| `sneaky 1.0.0` | needs rows for `Fs` and `Net`; the app grants `.Net` | `beyond_grant: [.Fs]`, so `scan` exits 1 |
+| `climber 1.0.0` | pure code, but its own `package.blood` says `caps: [.Net, .Fs]`; the app grants `.Net` | `beyond_grant: [.Fs]` with the `CapEscalation` note: the compiler refuses to build it |
+| `hidden 1.0.0` | a closure needing `Net`, `needs { std.os.Argv }`, `provide { std.sys.Net.Live }`, `@derive(http.Api)`, cap-free observations, a trait with a generic function, a service operation with a `needs` row | declared `.Net .Db .Ffi`, implicit `thread_id heap_counters step_counter platform`, deriver `http.Api` named in the notes, no "unused grant" claim |
 
 ## Applications
 
@@ -129,7 +131,8 @@ Run a fixture from the project root:
 |---|---|---|---|
 | `basic` | netprobe 0.1.0, quiet, relay, composite, hosts; the app provides `Disk: relay.Store needs { std.sys.Fs }` | 0 | complete, nothing beyond its grant; relay shows indirect `.Fs` |
 | `upgraded` | `basic` 0.2.0 with netprobe 0.2.0 and a grant of `.Net .Fs` | 0 | the project to compare against a `basic` baseline: `diff` exits 1 |
-| `kitchen` | allcaps (allow_ffi), native (allow_ffi), tick, sneaky | 1 | sneaky declares `.Fs` beyond its grant |
+| `kitchen` | allcaps (allow_ffi), native (allow_ffi), tick, sneaky, climber | 1 | sneaky's code and climber's manifest claim `.Fs` beyond their grant |
+| `tricks` | the `hidden` package with a grant of `.Fs .Net .Db` and `allow_ffi` | 0 | every hiding trick is visible in the report |
 | `cycle` | loop | 0 | a cycle between services is followed once; nothing is unknown |
 | `unfetched` | netprobe pinned to a hash that is not in the cache | 4 | sources not available |
 | `unlocked` | quiet, with no package.lock | 4 | contents not pinned |
@@ -334,6 +337,59 @@ pub fn read() needs { std.sys.Fs } { () }
 pub fn write() needs { std.sys.Net } { () }
 '''})
 
+    # Everything that might hide access, each as the compiler accepts it. What the
+    # compiler refuses (needs on a trait impl or a service operation, a concrete layer in
+    # needs, a system layer provided without a needs row) is over-reported, never missed.
+    hidden = package("hidden", "1.0.0", '    src: "src"\n    caps: [.Fs, .Net]\n', {
+        "src/hidden.blood": '''namespace hidden
+
+/// 1. A closure that needs the network: the compiler charges it to this function.
+fn net_get(u: str) -> u64 needs { std.sys.Net } { u.len() }
+
+pub fn run(f: str -> u64) -> u64 { f("x") }
+
+pub fn via_closure() -> u64 needs { std.sys.Net } {
+    run(|u: str| net_get(u))
+}
+
+/// 2. An extern service of the standard library other than Libc: native code.
+pub fn argv() -> u64 needs { std.os.Argv } { 1 }
+
+/// 3. Providing the system network layer: the compiler demands the needs row for it.
+pub fn dial() -> () fails { std.sys.IoError } needs { std.sys.Net } {
+    provide { std.sys.Net.Live } {
+        let _ = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Stream)?
+    }
+}
+
+/// 4. Code generation: the derived code is not in this file, and may use the granted .Fs.
+@derive(http.Api)
+pub struct Api { }
+
+/// 5. Cap-free observations: the thread id, allocation counters, a step counter, the platform.
+pub fn observe() -> u64 {
+    let a = std.perf.thread_id()
+    let b = std.perf.heap_allocs() + std.perf.steps()
+    if std.os.linux() { a + b } else { b }
+}
+
+/// 6. A trait and a generic function: the compiler forbids needs on an impl method,
+///    so nothing can hide here.
+pub trait Store {
+    fn put(s: Self, item: str) -> ()
+}
+
+pub fn save<T: Store>(t: T, item: str) {
+    t.put(item)
+}
+
+/// 7. A service operation that declares a need. The compiler refuses this; if a file
+///    like this ever compiled, the need would be the package's own.
+pub service Vault {
+    fn write(item: str) needs { std.sys.Db }
+}
+'''})
+
     # ---- applications ----------------------------------------------------------------------
     def E(name, version, **kw):
         e = {"name": name, "version": version, "hash": kw.pop("hash")}
@@ -385,17 +441,30 @@ pub fn main() -> () {
         E("hosts", "1.0.0", hash=hosts, caps=["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random"]),
     ], pkg_name="basic", version="0.2.0")
 
+    # A dependency that tries every hiding trick at once.
+    app("tricks", [{"name": "hidden", "caps": ["Fs", "Net", "Db"], "allow_ffi": True}],
+        [E("hidden", "1.0.0", hash=hidden, caps=["Fs", "Net", "Db"], allow_ffi=True)])
+
+    # A manifest that claims more than the grant: the compiler refuses (CapEscalation).
+    climber = package("climber", "1.0.0", '    src: "src"\n    caps: [.Net, .Fs]\n', {
+        "src/c.blood": '''namespace climber
+
+pub fn plain() -> u64 { 1 }
+'''})
+
     # Every capability through one dependency, plus native code and a timer.
     app("kitchen", [
         {"name": "allcaps", "caps": ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler"], "allow_ffi": True},
         {"name": "native", "caps": ["Net"], "allow_ffi": True},
         {"name": "tick", "caps": []},
         {"name": "sneaky", "caps": ["Net"]},
+        {"name": "climber", "caps": ["Net"]},
     ], [
         E("allcaps", "1.0.0", hash=allcaps, caps=["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler"], allow_ffi=True),
         E("native", "1.0.0", hash=native, caps=["Net"], allow_ffi=True),
         E("tick", "1.0.0", hash=tick, caps=[]),
         E("sneaky", "1.0.0", hash=sneaky, caps=["Net"]),
+        E("climber", "1.0.0", hash=climber, caps=["Net"]),
     ])
 
     # A dependency whose services form a cycle: unknown, never safe.

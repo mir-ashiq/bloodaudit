@@ -10,7 +10,7 @@ pub fn mk(name: str, version: str, move granted: Vec<bloodaudit.caps.Cap>, move 
         via: [["app", name.clone()]],
         granted: bloodaudit.report.GrantedOut { unlimited: false, caps: granted, allow_ffi: false, allow_callbacks: [], test_caps: [], unlocked: false, grant_via: [] },
         declared: bloodaudit.report.DeclaredOut { status: "ok", caps: declared, indirect: [], indirect_caps: indirect, demands: [], derived: [], rows: [], in_tests: [], unknown: [] },
-        ffi: Option<bloodaudit.report.FfiOut>.None, implicit: [], has_main: false, beyond_grant: [], over_granted: [], notes: [],
+        ffi: Option<bloodaudit.report.FfiOut>.None, implicit: [], derivers: [], has_main: false, beyond_grant: [], over_granted: [], notes: [],
     }
 }
 
@@ -278,4 +278,11 @@ fn pos_of(xs: Vec<str>, x: str) -> u64 {
         if xs[i] == x { return i }
     }
     xs.len()
+}
+
+test "out: the toolchain line names the version the rules were verified against" {
+    assert bloodaudit.render.toolchain_line("") == ""
+    assert bloodaudit.render.toolchain_line(bloodaudit.VERIFIED_TOOLCHAIN) == "toolchain pin: ${bloodaudit.VERIFIED_TOOLCHAIN}"
+    let other = bloodaudit.render.toolchain_line("0.0.29")
+    assert other.contains("0.0.29") && other.contains("verified against Blood 0.0.28 only")
 }

@@ -1,0 +1,3 @@
+namespace climber
+
+pub fn plain() -> u64 { 1 }

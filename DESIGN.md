@@ -83,8 +83,11 @@ From these the report derives:
   decides which layer to provide.
 - `demands`: the user-defined services the package's functions need. This is authority
   the application hands over, outside `caps`.
-- `implicit`: host access that needs no capability. Today `timer` for
-  `std.perf.now_ns`.
+- `implicit`: host access that needs no capability: `timer` for `std.perf.now_ns`,
+  `thread_id`, `heap_counters` (`std.perf.heap_allocs`, `heap_bytes`), `step_counter`
+  (`std.perf.steps`) and `platform` (`std.os.target_os`, `std.os.linux`).
+- `derivers`: every `@derive(..)` applied outside test files. One from outside the
+  standard library emits code this reader never sees, so `over_granted` is withheld.
 - `ffi`: native symbols, C sources, archives and `extern` services declared.
 
 Local packages differ from fetched ones. A fetched package with no `caps` gets none; a
@@ -241,7 +244,7 @@ the same input produce the same bytes. Reading a baseline refuses unknown keys.
 }
 ```
 
-`capability` is a capability word, `ffi` or `timer`. `kind` is `declared` (a `needs`
+`capability` is a capability word, `ffi` or one of the `implicit` names. `kind` is `declared` (a `needs`
 row names the capability), `layer` (the row names a service whose layer needs it),
 `implicit` (a cap-free call such as `std.perf.now_ns`), `ffi` (native code), or
 `granted` (the lock allows it although nothing declares it). `callers` holds up to
@@ -292,7 +295,8 @@ Audit {
     max_caps: [.Fs, .Clock]
     // Whether a dependency may run native code. Default: false.
     allow_ffi: false
-    // Acknowledge that a dependency reads the cap-free timer. Default: false.
+    // Acknowledge that a dependency reads the cap-free clock or counters (thread id,
+    // allocation and step counters). The platform is never a violation. Default: false.
     allow_timer: false
     // Whether a local `.Path` package without `caps` is acceptable. Default: false.
     allow_unlimited: false
@@ -320,6 +324,9 @@ is for a project that has read the native code it links.
 1. **Generated code.** Bodies produced by `@derive` or `std.meta` at compile time are not
    in the source text. A dependency can offer a deriver whose output has broad `needs`.
    The generated code lands in the application's package and runs with its authority.
+   bloodaudit records every deriver a package applies in `derivers`, names each one from
+   outside the standard library in a note, and for such a package makes no `over_granted`
+   claim, because generated code may use a grant without a `needs` row.
 2. **Native behavior.** `ffi` is reported as native and unknown. What the native code
    does is not analyzed.
 3. **Caller-passed authority.** A provided layer runs with the caller's authority.
@@ -336,17 +343,28 @@ is for a project that has read the native code it links.
    send what it reads. `scan` marks the combination `fs_and_net` so a reader notices it.
 8. **A tampered package cache.** The declared view comes from cached sources, which
    bloodaudit does not verify against the lock's `hash`. The granted view is unaffected
-   because it comes from the lock. Run `blood pkg fetch` from a trusted state first.
+   because it comes from the lock. One mismatch is reported: a cached manifest whose
+   `caps` claim more than the lock grants, which the compiler refuses as `CapEscalation`
+   (verified: `blood pkg lock` writes nothing and names the missing capability).
+   Run `blood pkg fetch` from a trusted state first.
 9. **Conditional code.** Code under `@target(os: ..)` or a feature-like condition is
    scanned on every branch. The result is an upper bound.
 10. **Unfamiliar syntax.** The lexer knows Blood 0.0.28. Anything it can not read makes
     the file `unknown`, which fails closed but gives no detail.
+11. **Another compiler version.** Every rule in section 5 was established against
+    Blood 0.0.28 by running it and reading its `pkg.sig`. A later compiler may charge a
+    service differently; bloodaudit never runs the compiler, so it cannot notice. `scan`
+    marks a `toolchain` pin other than 0.0.28.
+12. **A dependency run as a program.** The entry point of a package may provide system
+    layers on its grant alone, with no `needs` row. Fetched as a dependency, the compiler
+    refuses that (`service_wiring`, verified), so only running the package itself is
+    affected; such packages carry the `main` flag and a note.
 
 ## 9. Verification
 
 What was run, and what it showed (Blood 0.0.28, 2026-12-31):
 
-- `blood check`, `blood test` and `blood lint` are clean: 121 tests, 0 lint findings.
+- `blood check`, `blood test` and `blood lint` are clean: 125 tests, 0 lint findings.
 - **Unit and property tests** for the data-expression reader (arbitrary bytes never
   trap), the lexer (no string or comment form leaks a token; whitespace never changes
   tokens), the declaration extractor, the resolver (resolved capabilities are canonical
@@ -376,6 +394,25 @@ What was run, and what it showed (Blood 0.0.28, 2026-12-31):
   namespace-qualified declarations, and transitive dependencies of fetched packages
   treated as workspace members.
 
-Not verified: Windows and macOS; projects with `.Git` dependencies (the reader handles
-the shape, but no real git-backed package was audited); a tampered package cache; and
-the GitHub Actions workflow, which was written but not run.
+- **Trying to fool it.** Each hiding route was written as a package and given to the
+  compiler, then kept as `fixtures/apps/tricks` with an end-to-end test. A closure that
+  needs `Net`: charged to the enclosing function. A function providing
+  `std.sys.Net.Live`: refused without `needs { std.sys.Net }`; in the entry point of a
+  fetched package, refused outright, and calling a package's `main` is refused too. A
+  trait impl method or a service operation with a `needs` row: refused ("traits are
+  strictly pure"). The twelve extern services of the standard library other than `Libc`
+  (`std.os.Argv`, `std.os.ExitCleanup`, `FdAtSys`, `KqueueSys`, `UnameSys`, `EpollSys`,
+  `RandomSys`, `std.sys.SleepSys`, `FsSys`, `EnvSys`, `ProcSys`, `std.test.TrapChild`):
+  each is charged as `Ffi` and needs `allow_ffi`, so bloodaudit now classifies them as
+  native code by name instead of leaving them unresolved. A fetched package whose
+  manifest claims `caps` beyond its grant: `CapEscalation`, reported. A fetched package
+  that declares `trust: .Std`: discarded by the compiler (`locked_cache.blood` forces
+  `User`), so nothing to read. No route produced a false safe verdict. The one result
+  of this round that changed behaviour beyond classification: `allow_timer: false`
+  used to pass a package reading `std.perf.steps`, a counter as good as a clock for a
+  side channel; it now refuses every counter.
+
+Not verified: anything but Blood 0.0.28; Windows and macOS (only Linux x86_64 was
+used); projects with `.Git` dependencies (the reader handles the shape, and a local
+git-backed package was locked and checked by hand, but no remote one was audited); a
+tampered package cache; and the GitHub Actions workflow, which was written but not run.

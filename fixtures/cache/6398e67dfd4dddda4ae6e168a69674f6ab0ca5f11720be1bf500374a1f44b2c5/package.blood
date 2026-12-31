@@ -1,0 +1,6 @@
+Package {
+    name: "climber"
+    version: "1.0.0"
+    src: "src"
+    caps: [.Net, .Fs]
+}

@@ -18,11 +18,18 @@ pub struct Facts {
     pub timer_lines: Vec<Site>,
     pub libc_lines: Vec<Site>,
     pub unsafe_lines: Vec<Site>,
+    /// Derivers used outside test files: `http.Api` for `@derive(http.Api)`.
+    pub derivers: Vec<str>,
+    /// Cap-free observations other than the timer: thread id, allocation counters, platform.
+    pub observe: Vec<Observation>,
     pub unknown: Vec<str>,
     pub files: u64,
 }
 
 pub struct Site { pub file: str, pub line: u64 }
+
+/// A call of a standard function that observes the host without needing a capability.
+pub struct Observation { pub name: str, pub file: str, pub line: u64 }
 
 /// Limits that keep a hostile package from exhausting the auditor. Reaching one marks
 /// the package `unknown`, which fails closed.
@@ -66,6 +73,29 @@ pub fn list_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Sort strings by `std.Ord`, without a library sort-order helper.
+/// The names `scan` reports under `implicit`, each for calls the compiler accepts in any
+/// package, with no capability and no needs row (verified against 0.0.28).
+pub const IMPLICITS: Vec<str> = ["timer", "thread_id", "heap_counters", "step_counter", "platform"]
+
+/// The `implicit` word for an observed call, or "" when the name is not one of them.
+pub fn observe_word(name: str) -> str {
+    if name == "std.perf.now_ns" { "timer" } else if name == "std.perf.thread_id" { "thread_id" }
+        else if name == "std.perf.steps" { "step_counter" } else if name == "std.os.target_os" || name == "std.os.linux" { "platform" }
+        else if name == "std.perf.heap_allocs" || name == "std.perf.heap_bytes" { "heap_counters" } else { "" }
+}
+
+/// The standard library calls behind an `implicit` word, for messages.
+pub fn implicit_sources(word: str) -> str {
+    match word {
+        "timer" => "std.perf.now_ns",
+        "thread_id" => "std.perf.thread_id",
+        "heap_counters" => "std.perf.heap_allocs or std.perf.heap_bytes",
+        "step_counter" => "std.perf.steps",
+        "platform" => "std.os.target_os or std.os.linux",
+        _ => "unknown"
+    }
+}
+
 pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let used: Vec<bool> = [false for _ in xs]
@@ -84,7 +114,7 @@ pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
 
 /// Read and extract every source file under `dir` (or its `src` subdirectory).
 pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs } {
-    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
+    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], derivers: [], observe: [], unknown: [], files: 0 }
     // `src` must name a directory inside the package: never an absolute path or one
     // that climbs out of it.
     if src != "" && src != "." && !bloodaudit.manifest.path_confined(src) {
@@ -116,7 +146,7 @@ pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs }
 /// [[read_sources]] extracts files. No file system: for tests, and for callers that
 /// already hold the text.
 pub fn read_sources_text(name: str, files: Vec<(str, str)>) -> Facts {
-    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
+    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], derivers: [], observe: [], unknown: [], files: 0 }
     for (rel, text) in files { f = add_file(move f, rel, text.clone()) }
     f
 }
@@ -151,6 +181,11 @@ fn add_file(move f: Facts, shown: str, move text: str) -> Facts {
     for l in move parsed.timer_lines { f.timer_lines.push(Site { file: clean.clone(), line: l }) }
     for l in move parsed.libc_lines { f.libc_lines.push(Site { file: clean.clone(), line: l }) }
     for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: clean.clone(), line: l }) }
+    // Derivers and cap-free observations count only outside test files.
+    if !in_test {
+        for d in move parsed.derivers { if !f.derivers.contains(d) { f.derivers.push(d) } }
+        for (name, line) in move parsed.observe { f.observe.push(Observation { name, file: clean.clone(), line }) }
+    }
     f
 }
 
@@ -298,7 +333,13 @@ pub fn walk_one(w: World, move r: Resolved, owner: Owner, raw: str, move path: V
         return r
     }
     if raw == "std.Unsafe" { r.uses_unsafe = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; return r }
-    if raw == "std.os.Libc" { r.uses_libc = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; return r }
+    if raw == "std.os.Libc" { r.uses_libc = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; if !r.extern_services.contains(raw) { r.extern_services.push(raw.clone()) }; return r }
+    if bloodaudit.caps.std_extern_service(raw) {
+        // Any other `extern` service of the standard library is native code too.
+        if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }
+        if !r.extern_services.contains(raw) { r.extern_services.push(raw.clone()) }
+        return r
+    }
     if bloodaudit.caps.std_service_is_pure(raw) { return r }
     if bloodaudit.caps.derived_bases(raw) is .Some(_) {
         if !r.derived.contains(raw) { r.derived.push(raw.clone()) }

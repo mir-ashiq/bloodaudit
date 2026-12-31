@@ -90,7 +90,8 @@ pub fn scan_text(r: bloodaudit.report.Report) -> str {
     let deps = r.deps().len()
     lines.push("bloodaudit scan: ${r.root.name} ${r.root.version}")
     lines.push("packages: ${r.packages.len()} (${deps} dependencies, ${r.packages.len() - deps} audited package and workspace members)")
-    if r.toolchain_pin != "" { lines.push("toolchain pin: ${r.toolchain_pin}") }
+    let pin = toolchain_line(r.toolchain_pin)
+    if pin != "" { lines.push(pin) }
     lines.push("complete: ${if r.complete { "yes" } else { "no" }}")
     lines.push("")
     lines.push("granted  what package.blood lets the package use; the compiler refuses code that goes beyond it")
@@ -181,14 +182,18 @@ pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
             for s in f.c_sources.clone() { out.push("               C source ${s}") }
             for s in f.libs.clone() { out.push("               library ${s}") }
             for s in f.archive_urls.clone() { out.push("               archive ${s}") }
-            for s in f.extern_services.clone() { out.push("               extern service ${s}") }
-            if f.uses_libc { out.push("               uses std.os.Libc") }
+            for s in f.extern_services.clone() {
+                if s == "std.os.Libc" { continue }
+                if bloodaudit.caps.std_extern_service(s) { out.push("               needs ${s}, a native service of the standard library") }
+                else { out.push("               extern service ${s}") }
+            }
+            if f.uses_libc { out.push("               needs std.os.Libc, a native service of the standard library") }
             if f.uses_unsafe { out.push("               uses std.Unsafe") }
         },
         .None => ()
     }
     for cb in p.granted.allow_callbacks.clone() { out.push("  callbacks  may register native callbacks: ${cb}") }
-    for i in p.implicit.clone() { out.push("  implicit   ${i}: reads the clock with std.perf.now_ns, which needs no capability") }
+    for i in p.implicit.clone() { out.push("  implicit   ${i}: ${implicit_text(i)}") }
     if p.declared.in_tests.len() != 0 { out.push("  in tests   ${caps_text(p.declared.in_tests)} named only in *_tests.blood files, which run under blood test") }
     if p.granted.test_caps.len() != 0 && p.local { out.push("  test caps  ${words_dotted(p.granted.test_caps)} granted to test code by the manifest") }
     for n in p.notes.clone() { out.push("  note       ${n}") }
@@ -197,8 +202,29 @@ pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
     out
 }
 
+/// The toolchain line of `scan`: a pin is repeated, and one other than the version the
+/// rules were verified against is marked, because nothing here can tell what it changes.
+pub fn toolchain_line(pin: str) -> str {
+    if pin == "" { return "" }
+    if pin == bloodaudit.VERIFIED_TOOLCHAIN { "toolchain pin: ${pin}" }
+    else { "toolchain pin: ${pin} (bloodaudit's rules were verified against Blood ${bloodaudit.VERIFIED_TOOLCHAIN} only)" }
+}
+
+/// What an `implicit` entry means. None of these needs a capability, so no grant and no
+/// `needs` row shows them; the compiler accepts them in any package (verified on 0.0.28).
+pub fn implicit_text(name: str) -> str {
+    match name {
+        "timer" => "reads the clock with std.perf.now_ns, which needs no capability",
+        "thread_id" => "reads which thread it runs on with ${bloodaudit.scan.implicit_sources(name)}, which needs no capability",
+        "heap_counters" => "reads allocation counters with ${bloodaudit.scan.implicit_sources(name)}, which need no capability",
+        "step_counter" => "reads a step counter with ${bloodaudit.scan.implicit_sources(name)}, which needs no capability",
+        "platform" => "reads the platform with ${bloodaudit.scan.implicit_sources(name)}, which need no capability; this is a constant of the binary",
+        _ => "needs no capability"
+    }
+}
+
 /// The word for a capability or special target as the user wrote it on the command line.
-fn cap_label(capability: str) -> str { if capability == "ffi" || capability == "timer" { capability } else { ".${capability}" } }
+fn cap_label(capability: str) -> str { if capability == "ffi" || bloodaudit.scan.IMPLICITS.contains(capability.clone()) { capability } else { ".${capability}" } }
 
 /// The text of `bloodaudit why`.
 pub fn why_text(w: bloodaudit.why.WhyOut) -> str {
@@ -243,7 +269,7 @@ fn change_text(c: bloodaudit.diff.Change, cur: bloodaudit.report.Report) -> str 
         "declared_caps_added" => "its code now requires ${caps}",
         "declared_caps_removed" => "its code no longer requires ${caps}",
         "indirect_caps_added" => "its code now reaches ${caps} through a service it asks its caller for",
-        "implicit_added" => "its code now reads the clock with std.perf.now_ns (${c.to}), which needs no capability",
+        "implicit_added" => "its code now observes the runtime without a capability: ${c.to} (${bloodaudit.scan.implicit_sources(c.to)})",
         "ffi_started" => "its code now uses native code",
         "unlimited_started" => "it is now a local package without caps, so it has every capability",
         _ => c.kind.clone()

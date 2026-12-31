@@ -131,8 +131,13 @@ pub fn check(policy: bloodaudit.policy.Policy, report: bloodaudit.report.Report)
         if p.granted.allow_callbacks.len() != 0 && !a.allow_ffi {
             violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "callbacks_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} may register native callbacks: ${std.text.join(p.granted.allow_callbacks, ", ")}" })
         }
-        if p.implicit.contains("timer") && !policy.allow_timer {
-            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "timer_not_allowed", caps: [], message: "${p.name} reads the clock through std.perf.now_ns, which needs no capability" })
+        // `allow_timer` covers every cap-free observation of the runtime: the clock, and the
+        // thread-id, allocation and step counters, which can all serve as a coarse clock.
+        // The platform is a constant of the binary and is never a violation.
+        for i in p.implicit.clone() {
+            if i != "platform" && !policy.allow_timer {
+                violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "timer_not_allowed", caps: [], message: "${p.name} observes the runtime through ${bloodaudit.scan.implicit_sources(i)} (${i}), which needs no capability" })
+            }
         }
     }
     let verdict = if incomplete.len() != 0 && policy.fail_on_unknown { "incomplete" } else if violations.len() != 0 { "fail" } else { "pass" }

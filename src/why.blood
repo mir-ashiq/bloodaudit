@@ -31,13 +31,12 @@ pub struct WhyOut {
 }
 
 /// A target the user asked about.
-@derive(std.Copy)
-pub enum Target { Capability { cap: bloodaudit.caps.Cap }, Native, Timer }
+pub enum Target { Capability { cap: bloodaudit.caps.Cap }, Native, Implicit { name: str } }
 
 /// Parse the capability word on the command line.
 pub fn parse_target(word: str) -> Option<Target> {
     if word == "ffi" || word == "native" || word == "Ffi" { return .Some(Target.Native) }
-    if word == "timer" { return .Some(Target.Timer) }
+    if bloodaudit.scan.IMPLICITS.contains(word.clone()) { return .Some(Target.Implicit { name: word.clone() }) }
     match bloodaudit.caps.parse(word) {
         .Some(cap) => .Some(Target.Capability { cap }),
         .None => .None
@@ -45,7 +44,7 @@ pub fn parse_target(word: str) -> Option<Target> {
 }
 
 pub fn Target.word(t: Target) -> str {
-    match t { Target.Capability { cap } => bloodaudit.caps.Cap.word(cap), Target.Native => "ffi", Target.Timer => "timer" }
+    match t { Target.Capability { cap } => bloodaudit.caps.Cap.word(cap), Target.Native => "ffi", Target.Implicit { name } => name.clone() }
 }
 
 /// Whether a resolved definition reaches `t` directly.
@@ -53,7 +52,7 @@ fn reaches_direct(r: bloodaudit.scan.Resolved, t: Target) -> bool {
     match t {
         Target.Capability { cap } => r.direct.contains(cap),
         Target.Native => r.direct.contains(bloodaudit.caps.Cap.Ffi) || r.extern_services.len() != 0 || r.uses_libc || r.uses_unsafe,
-        Target.Timer => false
+        Target.Implicit { name } => false
     }
 }
 
@@ -61,7 +60,7 @@ fn reaches_indirect(r: bloodaudit.scan.Resolved, t: Target) -> bool {
     match t {
         Target.Capability { cap } => r.indirect_caps().contains(cap),
         Target.Native => r.indirect_caps().contains(bloodaudit.caps.Cap.Ffi),
-        Target.Timer => false
+        Target.Implicit { name } => false
     }
 }
 
@@ -204,11 +203,22 @@ pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaud
     // Sources that could not be read or lexed, and graph problems such as a missing lock entry.
     for u in f.unknown { unknown.push(u.clone()) }
     for u in pkg.problems { unknown.push(u.clone()) }
-    // The timer needs no capability and has no needs row.
-    if target is Target.Timer {
-        for site in f.timer_lines {
-            evidence.push(EvidenceOut { kind: "implicit", definition: "", file: site.file.clone(), line: site.line, needs: [], path: ["std.perf.now_ns", "timer"], callers: [] })
-        }
+    // Cap-free observations need no capability and have no needs row: one evidence
+    // entry per call site.
+    match target {
+        Target.Implicit { name } => {
+            if name == "timer" {
+                for site in f.timer_lines {
+                    evidence.push(EvidenceOut { kind: "implicit", definition: "", file: site.file.clone(), line: site.line, needs: [], path: ["std.perf.now_ns", "timer"], callers: [] })
+                }
+            }
+            for o in f.observe.clone() {
+                if bloodaudit.scan.observe_word(o.name) == name {
+                    evidence.push(EvidenceOut { kind: "implicit", definition: "", file: o.file.clone(), line: o.line, needs: [], path: [o.name.clone(), name.clone()], callers: [] })
+                }
+            }
+        },
+        _ => ()
     }
     // Native code.
     if target is Target.Native {
@@ -226,7 +236,7 @@ pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaud
     let granted_hit = match target {
         Target.Capability { cap } => !pkg.granted.unlimited && pkg.granted.caps.contains(cap),
         Target.Native => pkg.granted.allow_ffi,
-        Target.Timer => false
+        Target.Implicit { name } => false
     }
     if evidence.len() == 0 && granted_hit {
         evidence.push(EvidenceOut { kind: "granted", definition: "", file: "", line: 0, needs: [], path: ["lock", target.word()], callers: [] })

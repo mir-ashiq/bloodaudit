@@ -88,8 +88,12 @@ pub struct PackageOut {
     pub declared: DeclaredOut,
     /// Present only when the package declares or uses native code.
     pub ffi: Option<FfiOut>,
-    /// Host access that needs no capability: `timer`.
+    /// Host access that needs no capability: `timer`, `thread_id`, `heap_counters`,
+    /// `step_counter`, `platform`.
     pub implicit: Vec<str>,
+    /// Derivers used outside test files, as written: `http.Api` for `@derive(http.Api)`.
+    /// Generated code is not read; see `notes`.
+    pub derivers: Vec<str>,
     pub has_main: bool,
     pub beyond_grant: Vec<bloodaudit.caps.Cap>,
     pub over_granted: Vec<bloodaudit.caps.Cap>,
@@ -132,7 +136,7 @@ pub fn collect(p: bloodaudit.graph.Project) -> Vec<bloodaudit.scan.Facts> needs 
         }
         match dir {
             .Some(d) => facts.push(bloodaudit.scan.read_sources(n.name, d, src)),
-            .None => facts.push(bloodaudit.scan.Facts { name: n.name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 })
+            .None => facts.push(bloodaudit.scan.Facts { name: n.name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], derivers: [], observe: [], unknown: [], files: 0 })
         }
     }
     facts
@@ -168,7 +172,7 @@ priv fn facts_of(facts: Vec<bloodaudit.scan.Facts>, name: str) -> bloodaudit.sca
     for f in facts {
         if f.name == name { return f.clone() }
     }
-    bloodaudit.scan.Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: ["internal: facts missing"], files: 0 }
+    bloodaudit.scan.Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], derivers: [], observe: [], unknown: ["internal: facts missing"], files: 0 }
 }
 
 priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, f: bloodaudit.scan.Facts) -> PackageOut {
@@ -192,16 +196,32 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     let indirect = indirect_out(r.indirect)
     let indirect_caps = r.indirect_caps()
     let ffi = ffi_out(n.manifest, r.clone())
+    let derivers = bloodaudit.scan.sort_strings(f.derivers)
+    // A deriver that is not from the standard library emits code this reader never sees.
+    let generated: Vec<str> = []
+    for d in derivers { if !d.starts_with("std.") { generated.push(d.clone()) } }
     // Only what the package declares itself is bounded by its grant: the compiler refuses
     // code whose needs exceed `caps`. Access through a service the caller provides is the
     // caller's authority and is reported as indirect, never as beyond the grant.
     let beyond: Vec<bloodaudit.caps.Cap> = []
     let over: Vec<bloodaudit.caps.Cap> = []
+    let claimed_over: Vec<bloodaudit.caps.Cap> = []
     if !n.granted.unlimited {
         // Native code is granted through `allow_ffi`, not through `caps`.
         let held = if n.granted.allow_ffi { bloodaudit.caps.union(n.granted.caps, [bloodaudit.caps.Cap.Ffi]) } else { n.granted.caps.clone() }
         beyond = bloodaudit.caps.minus(r.direct, held)
-        if ffi is .None { over = bloodaudit.caps.minus(n.granted.caps, r.direct) }
+        // A fetched package's own `caps` may narrow its grant, never widen it: an entry
+        // beyond the grant is a CapEscalation, which the compiler refuses to build.
+        match n.manifest.clone() {
+            .Some(pm) => match pm.caps {
+                .Some(claimed) => for c in claimed { if !n.granted.caps.contains(c) { claimed_over.push(c) } },
+                .None => ()
+            },
+            .None => ()
+        }
+        beyond = bloodaudit.caps.union(beyond, claimed_over)
+        // With a third-party deriver, code that is not in the source may use a grant.
+        if ffi is .None && generated.len() == 0 { over = bloodaudit.caps.minus(n.granted.caps, r.direct) }
     }
     let notes: Vec<str> = []
     if n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Direct || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Transitive || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.TestOnly {
@@ -209,9 +229,24 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     }
     if n.granted.unlocked { notes.push("not locked: its contents are not pinned") }
     if bloodaudit.caps.can_exfiltrate(n.granted.caps) || bloodaudit.caps.can_exfiltrate(bloodaudit.caps.union(r.direct, r.indirect_caps())) { notes.push("fs_and_net: it can read files and reach the network") }
-    if f.has_main { notes.push("has a main: it is also a program that can be run") }
+    // The audited package and workspace members are the user's own code; for a dependency
+    // that is also a program, an entry point can provide system layers on its grant alone.
+    if f.has_main && n.kind is bloodaudit.graph.NodeKind.Root == false && n.kind is .Member == false {
+        if n.granted.unlimited || n.granted.caps.len() != 0 { notes.push("has a main: run as a program, it can use its granted capabilities without a needs row (fetched as a dependency, the compiler refuses it a system layer)") }
+        else { notes.push("has a main: it is also a program that can be run") }
+    }
+    for g in generated { notes.push("code generation from ${g}: generated code is not read, so a granted capability may be in use without a needs row") }
+    if claimed_over.len() != 0 {
+        let words = [".${w}" for w in bloodaudit.caps.words(claimed_over)]
+        notes.push("package.blood claims ${std.text.join(words, " ")} beyond its grant: the compiler refuses to build it (CapEscalation)")
+    }
     let implicit: Vec<str> = []
     if f.timer_lines.len() != 0 { implicit.push("timer") }
+    for o in f.observe {
+        let word = bloodaudit.scan.observe_word(o.name)
+        if word != "" && !implicit.contains(word.clone()) { implicit.push(word) }
+    }
+    let implicit = bloodaudit.scan.sort_strings(implicit)
     PackageOut {
         name: n.name.clone(), version: n.version.clone(), kind: kind_word(n.kind), local: n.local,
         source: SourceOut { kind: n.source.kind.clone(), url: n.source.url.clone(), rev: n.source.rev.clone(), git_ref: n.source.git_ref.clone(), hash: n.source.hash.clone(), path: n.source.path.clone() },
@@ -220,6 +255,7 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
         declared: DeclaredOut { status, caps, indirect, indirect_caps, demands: demand_out(move r.demands), derived, rows, in_tests: test_caps_of(f), unknown },
         ffi,
         implicit,
+        derivers,
         has_main: f.has_main,
         beyond_grant: beyond,
         over_granted: over,
