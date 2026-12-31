@@ -377,6 +377,8 @@ is for a project that has read the native code it links.
 What was run, and what it showed (Blood 0.0.28, 2026-12-31):
 
 - `blood check`, `blood test` and `blood lint` are clean: 126 tests, 0 lint findings.
+- **On GitHub Actions**: the workflow passes on `ubuntu-latest`, with Blood installed by
+  its own installer and Clang installed by the workflow itself.
 - **Unit and property tests** for the data-expression reader (arbitrary bytes never
   trap), the lexer (no string or comment form leaks a token; whitespace never changes
   tokens), the declaration extractor, the resolver (resolved capabilities are canonical
@@ -433,4 +435,4 @@ What was run, and what it showed (Blood 0.0.28, 2026-12-31):
 Not verified: anything but Blood 0.0.28; Windows and macOS (only Linux x86_64 was
 used); projects with `.Git` dependencies (the reader handles the shape, and a local
 git-backed package was locked and checked by hand, but no remote one was audited); a
-tampered package cache; and the GitHub Actions workflow, which was written but not run.
+tampered package cache; and the workflow on any runner image other than `ubuntu-latest`.

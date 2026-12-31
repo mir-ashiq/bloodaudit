@@ -31,6 +31,13 @@ Lines of Blood: about 5,850 in `src/` (1,800 of them tests).
   was run this way in order, on the final commit.
 - **Exit codes** 0, 1, 2, 3 and 4 are each asserted end to end for the commands that
   produce them (exit 5 is the internal-error path and has no fixture).
+- **On GitHub Actions**, on `ubuntu-latest` with Blood installed by its own installer:
+  the workflow's nine steps pass (`ci.yml`: Clang, Blood, types and effects, tests,
+  lint, build, and the command line against the fixtures).
+- **The repository's history**: every commit is authored and committed under the
+  GitHub no-reply address, and an accidentally committed core dump (the memory of a
+  crashed test binary, holding the build machine's environment) was removed from every
+  commit before the repository was made public.
 - **Against the compiler, on a real project with 16 locked dependencies** (`csv`,
   `config`, `bsqlite`, `sql`, `mcp.stdio`, `tree_sitter`, `tls.awslc`, `http`, `quic`
   and their transitive packages): the lock and manifest reading agrees with
@@ -113,13 +120,9 @@ From the second round (trying to fool it, and running it on the real project aga
 
 ## Not tested
 
-- **The GitHub Actions workflow has not run on GitHub.** Every push to the private
-  repository produced a run that GitHub refused to start: "The job was not started
-  because recent account payments have failed or your spending limit needs to be
-  increased." That is an account setting, not a defect in the workflow, whose steps pass
-  from a fresh clone as described above. Actions on a public repository is not billed
-  this way; until the account's billing is fixed, the first green run can only follow
-  the repository becoming public.
+- Actions on a *private* repository: GitHub refused to start any job on this account
+  for billing reasons while the repository was private, so the workflow has only run
+  on the public repository.
 - **Any compiler other than Blood 0.0.28**, on which every rule was established.
 - Windows and macOS: only Linux on x86_64 was used.
 - A remote `.Git` dependency: the reader handles the shape, and the fooling experiments
