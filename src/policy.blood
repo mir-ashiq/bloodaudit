@@ -28,26 +28,26 @@ pub fn parse_policy(move text: str) -> bloodaudit.policy.Policy fails { bloodaud
     let d = try { bloodaudit.data.parse(text)? } catch { e => fail err(file, e) }
     let fields = try { bloodaudit.data.Data.tag(d, "Audit", ["max_caps", "allow_ffi", "allow_timer", "allow_unlimited", "fail_on_unknown", "include_tests", "deps"])? } catch { e => fail err(file, e) }
     let deps: Vec<DepRule> = []
-    let dep_items = try { bloodaudit.data.DataField.list(fields.clone(), "deps")? } catch { e => fail err(file, e) }
+    let dep_items = try { bloodaudit.data.DataField.list(fields, "deps")? } catch { e => fail err(file, e) }
     for v in move dep_items {
         let rf = try { bloodaudit.data.Data.tag(v, "Dep", ["name", "caps", "allow_ffi", "unlimited"])? } catch { e => fail err(file, e) }
-        let name = try { bloodaudit.data.DataField.text(rf.clone(), "name")? } catch { e => fail err(file, e) }
-        if !bloodaudit.manifest.name_ok(name.clone()) { bad(file, "rule names '${name}', which is not a valid package name")? }
+        let name = try { bloodaudit.data.DataField.text(rf, "name")? } catch { e => fail err(file, e) }
+        if !bloodaudit.manifest.name_ok(name) { bad(file, "rule names '${name}', which is not a valid package name")? }
         for r in deps.clone() {
             if r.name == name { bad(file, "two rules name '${name}'")? }
         }
-        deps.push(DepRule { name, caps: caps_of(file, rf.clone(), "caps")?, allow_ffi: try { bloodaudit.data.DataField.flag(rf.clone(), "allow_ffi")? } catch { e => fail err(file, e) }, unlimited: try { bloodaudit.data.DataField.flag(rf, "unlimited")? } catch { e => fail err(file, e) } })
+        deps.push(DepRule { name, caps: caps_of(file, rf, "caps")?, allow_ffi: try { bloodaudit.data.DataField.flag(rf, "allow_ffi")? } catch { e => fail err(file, e) }, unlimited: try { bloodaudit.data.DataField.flag(rf, "unlimited")? } catch { e => fail err(file, e) } })
     }
     bloodaudit.policy.Policy {
-        max_caps: caps_of(file, fields.clone(), "max_caps")?,
-        allow_ffi: try { bloodaudit.data.DataField.flag(fields.clone(), "allow_ffi")? } catch { e => fail err(file, e) },
-        allow_timer: try { bloodaudit.data.DataField.flag(fields.clone(), "allow_timer")? } catch { e => fail err(file, e) },
-        allow_unlimited: try { bloodaudit.data.DataField.flag(fields.clone(), "allow_unlimited")? } catch { e => fail err(file, e) },
-        fail_on_unknown: match bloodaudit.data.DataField.find(fields.clone(), "fail_on_unknown") {
+        max_caps: caps_of(file, fields, "max_caps")?,
+        allow_ffi: try { bloodaudit.data.DataField.flag(fields, "allow_ffi")? } catch { e => fail err(file, e) },
+        allow_timer: try { bloodaudit.data.DataField.flag(fields, "allow_timer")? } catch { e => fail err(file, e) },
+        allow_unlimited: try { bloodaudit.data.DataField.flag(fields, "allow_unlimited")? } catch { e => fail err(file, e) },
+        fail_on_unknown: match bloodaudit.data.DataField.find(fields, "fail_on_unknown") {
             .None => true,
-            .Some(_) => try { bloodaudit.data.DataField.flag(fields.clone(), "fail_on_unknown")? } catch { e => fail err(file, e) }
+            .Some(_) => try { bloodaudit.data.DataField.flag(fields, "fail_on_unknown")? } catch { e => fail err(file, e) }
         },
-        include_tests: try { bloodaudit.data.DataField.flag(fields.clone(), "include_tests")? } catch { e => fail err(file, e) },
+        include_tests: try { bloodaudit.data.DataField.flag(fields, "include_tests")? } catch { e => fail err(file, e) },
         deps,
     }
 }
@@ -112,15 +112,15 @@ pub fn check(policy: bloodaudit.policy.Policy, report: bloodaudit.report.Report)
     for p in report.packages {
         if p.kind == "root" || p.kind == "member" { continue }
         if p.kind == "test_only" && !policy.include_tests { continue }
-        let a = policy.allowance(p.name.clone())
+        let a = policy.allowance(p.name)
         if p.declared.status != "ok" { incomplete.push(Incomplete { package: p.name.clone(), reasons: p.declared.unknown.clone() }) }
         if p.granted.unlocked { incomplete.push(Incomplete { package: p.name.clone(), reasons: ["is not pinned by package.lock"] }) }
         let reaches = p.reaches()
         // Native code is allowed through `allow_ffi`, not through the capability list.
-        let allowed = if a.allow_ffi { bloodaudit.caps.union(a.caps.clone(), [bloodaudit.caps.Cap.Ffi]) } else { a.caps.clone() }
-        let over = bloodaudit.caps.minus(bloodaudit.caps.union(p.granted.caps.clone(), reaches.clone()), allowed.clone())
+        let allowed = if a.allow_ffi { bloodaudit.caps.union(a.caps, [bloodaudit.caps.Cap.Ffi]) } else { a.caps.clone() }
+        let over = bloodaudit.caps.minus(bloodaudit.caps.union(p.granted.caps, reaches), allowed)
         if over.len() != 0 {
-            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "cap_not_allowed", caps: over.clone(), message: "${p.name} may use ${dotted(a.caps.clone())} but is granted or uses ${dotted(over.clone())}" })
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "cap_not_allowed", caps: over.clone(), message: "${p.name} may use ${dotted(a.caps)} but is granted or uses ${dotted(over)}" })
         }
         if p.granted.unlimited && !a.unlimited {
             violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "unlimited_not_allowed", caps: [], message: "${p.name} is a local package without caps, so it has every capability; allow it with unlimited: true" })
@@ -129,7 +129,7 @@ pub fn check(policy: bloodaudit.policy.Policy, report: bloodaudit.report.Report)
             violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "ffi_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} can run native code (ffi), which the policy does not allow" })
         }
         if p.granted.allow_callbacks.len() != 0 && !a.allow_ffi {
-            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "callbacks_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} may register native callbacks: ${std.text.join(p.granted.allow_callbacks.clone(), ", ")}" })
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "callbacks_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} may register native callbacks: ${std.text.join(p.granted.allow_callbacks, ", ")}" })
         }
         if p.implicit.contains("timer") && !policy.allow_timer {
             violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "timer_not_allowed", caps: [], message: "${p.name} reads the clock through std.perf.now_ns, which needs no capability" })

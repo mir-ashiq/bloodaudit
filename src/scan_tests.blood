@@ -6,7 +6,7 @@ priv fn facts_of(name: str, files: Vec<(str, str)>) -> Facts fails { bloodaudit.
     let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
     for (file, src) in files {
         let parsed = bloodaudit.decls.extract(src.clone())?
-        let in_test = is_test_file(file.clone())
+        let in_test = is_test_file(file)
         if parsed.has_main && !in_test { f.has_main = true }
         for d in move parsed.defs {
             f.defs.push(DefSite { def: d, file: file.clone(), in_test_file: in_test })
@@ -18,7 +18,7 @@ priv fn facts_of(name: str, files: Vec<(str, str)>) -> Facts fails { bloodaudit.
     f
 }
 
-priv fn caps_of(r: Resolved) -> Vec<str> { bloodaudit.caps.words(r.direct.clone()) }
+priv fn caps_of(r: Resolved) -> Vec<str> { bloodaudit.caps.words(r.direct) }
 
 priv fn world_of(move facts: Vec<Facts>) -> World { build_world(move facts) }
 
@@ -64,7 +64,7 @@ test "scan: a user service in the same package resolves through its layer" {
     let i = r.indirect[0].clone()
     assert bloodaudit.caps.Cap.word(i.cap) == "Net" && i.service == "evil.Fetcher" && i.layer == "evil.Fetcher.Live" && i.package == "evil"
     assert r.demands.len() == 1 && r.demands[0].service == "evil.Fetcher" && r.demands[0].layers.len() == 1
-    assert r.all_caps() == [bloodaudit.caps.Cap.Net]
+    assert bloodaudit.caps.union(r.direct, r.indirect_caps()) == [bloodaudit.caps.Cap.Net]
     assert r.unknown == []
 }
 
@@ -142,14 +142,14 @@ test "scan: sources are read from disk with hidden directories skipped" {
         let t = std.test.TempDir.with_prefix("ba-scan")?
         defer std.test.TempDir.close_quiet(move t)
         let pkg = t.join("pkg")?
-        std.sys.Fs.make_dir_all(std.path.join(pkg.clone(), "src/deep"))?
-        std.sys.Fs.make_dir_all(std.path.join(pkg.clone(), ".blood/store"))?
-        std.sys.write_text(std.path.join(pkg.clone(), "src/a.blood"), "namespace q\n\npub fn f() -> u64 needs { std.sys.Fs } { 1 }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "src/deep/b.blood"), "namespace q\n\npub fn g() -> u64 needs { std.sys.Process } { 2 }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "src/deep/b_tests.blood"), "namespace q\n\ntest \"t\" { assert true }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), ".blood/store/x.blood"), "fn hidden() needs { std.sys.Net } { }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "src/notes.txt"), "not blood")?
-        let f = read_sources("q", pkg.clone(), "src")
+        std.sys.Fs.make_dir_all(std.path.join(pkg, "src/deep"))?
+        std.sys.Fs.make_dir_all(std.path.join(pkg, ".blood/store"))?
+        std.sys.write_text(std.path.join(pkg, "src/a.blood"), "namespace q\n\npub fn f() -> u64 needs { std.sys.Fs } { 1 }\n")?
+        std.sys.write_text(std.path.join(pkg, "src/deep/b.blood"), "namespace q\n\npub fn g() -> u64 needs { std.sys.Process } { 2 }\n")?
+        std.sys.write_text(std.path.join(pkg, "src/deep/b_tests.blood"), "namespace q\n\ntest \"t\" { assert true }\n")?
+        std.sys.write_text(std.path.join(pkg, ".blood/store/x.blood"), "fn hidden() needs { std.sys.Net } { }\n")?
+        std.sys.write_text(std.path.join(pkg, "src/notes.txt"), "not blood")?
+        let f = read_sources("q", pkg, "src")
         assert f.files == 3 && f.unknown == []
         let r = resolve_package(world_of([f.clone()]), f)
         assert caps_of(r) == ["Fs", "Process"]
@@ -161,10 +161,10 @@ test "scan: a file that cannot be lexed makes the package unknown" {
         let t = std.test.TempDir.with_prefix("ba-scan")?
         defer std.test.TempDir.close_quiet(move t)
         let pkg = t.join("pkg")?
-        std.sys.Fs.make_dir_all(pkg.clone())?
-        std.sys.write_text(std.path.join(pkg.clone(), "a.blood"), "fn f() { let s = \"open\n}\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "b.blood"), "fn g() needs { std.sys.Net } { }\n")?
-        let f = read_sources("q", pkg.clone(), ".")
+        std.sys.Fs.make_dir_all(pkg)?
+        std.sys.write_text(std.path.join(pkg, "a.blood"), "fn f() { let s = \"open\n}\n")?
+        std.sys.write_text(std.path.join(pkg, "b.blood"), "fn g() needs { std.sys.Net } { }\n")?
+        let f = read_sources("q", pkg, ".")
         // The error names the line where the string opened, which is the line to fix.
         assert f.unknown.len() == 1 && f.unknown[0].starts_with("a.blood:1: unterminated")
         let empty = read_sources("q", t.join("missing")?, ".")
@@ -184,8 +184,8 @@ test "scan: resolved caps are canonical for arbitrary needs lists" (seed: u64, m
     src.push(" } { }\n")
     let f = facts_of("p", [("p.blood", src)])?
     let r = resolve_package(world_of([f.clone()]), f)
-    let all = r.all_caps()
-    assert all == bloodaudit.caps.sorted(all.clone())
+    let all = bloodaudit.caps.union(r.direct, r.indirect_caps())
+    assert all == bloodaudit.caps.sorted(all)
     for c in r.direct { assert all.contains(c) }
     for i in r.indirect { assert all.contains(i.cap) }
 }
@@ -195,13 +195,13 @@ test "scan: package.blood and workspace.blood are data files, never source" {
         let t = std.test.TempDir.with_prefix("ba-scan-data")?
         defer std.test.TempDir.close_quiet(move t)
         let pkg = t.join("pkg")?
-        std.sys.Fs.make_dir_all(std.path.join(pkg.clone(), "sub"))?
-        std.sys.write_text(std.path.join(pkg.clone(), "package.blood"), "Package { name: \"native\", caps: [.Net], ffi: Ffi { symbols: [\"na_*\"], archives: [Archive { target: \"x\", url: \"u\", sha256: \"0\" }] } }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "workspace.blood"), "Workspace { members: [\"a/*\"] }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "lib.blood"), "namespace native\n\npub fn plain() -> u64 { 1 }\n")?
-        std.sys.write_text(std.path.join(pkg.clone(), "sub/package.blood"), "Package { name: \"nested\", caps: [.Db] }\n")?
+        std.sys.Fs.make_dir_all(std.path.join(pkg, "sub"))?
+        std.sys.write_text(std.path.join(pkg, "package.blood"), "Package { name: \"native\", caps: [.Net], ffi: Ffi { symbols: [\"na_*\"], archives: [Archive { target: \"x\", url: \"u\", sha256: \"0\" }] } }\n")?
+        std.sys.write_text(std.path.join(pkg, "workspace.blood"), "Workspace { members: [\"a/*\"] }\n")?
+        std.sys.write_text(std.path.join(pkg, "lib.blood"), "namespace native\n\npub fn plain() -> u64 { 1 }\n")?
+        std.sys.write_text(std.path.join(pkg, "sub/package.blood"), "Package { name: \"nested\", caps: [.Db] }\n")?
         assert is_source_file("lib.blood") && !is_source_file("package.blood") && !is_source_file("workspace.blood") && !is_source_file("README.md")
-        let f = read_sources("native", pkg.clone(), ".")
+        let f = read_sources("native", pkg, ".")
         assert f.files == 1 && f.unknown == [] && f.defs.len() == 1 && f.defs[0].def.needs == []
     }
 }

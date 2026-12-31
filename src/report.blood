@@ -121,7 +121,7 @@ pub fn collect(p: bloodaudit.graph.Project) -> Vec<bloodaudit.scan.Facts> needs 
             .None => "."
         }
         match dir {
-            .Some(d) => facts.push(bloodaudit.scan.read_sources(n.name.clone(), d, src)),
+            .Some(d) => facts.push(bloodaudit.scan.read_sources(n.name, d, src)),
             .None => facts.push(bloodaudit.scan.Facts { name: n.name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 })
         }
     }
@@ -135,8 +135,8 @@ pub fn build(p: bloodaudit.graph.Project, facts: Vec<bloodaudit.scan.Facts>) -> 
     let w = bloodaudit.scan.build_world(facts.clone())
     let packages: Vec<PackageOut> = []
     for n in p.nodes {
-        let f = facts_of(facts.clone(), n.name.clone())
-        let r = bloodaudit.scan.resolve_package(w, f.clone())
+        let f = facts_of(facts, n.name)
+        let r = bloodaudit.scan.resolve_package(w, f)
         packages.push(package_out(n, r, f))
     }
     let problems: Vec<str> = []
@@ -171,7 +171,7 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     for u in move unknown { if !unique.contains(u.clone()) { unique.push(u.clone()) } }
     let unknown = unique
     let status = if unknown.len() == 0 { "ok" } else { "unknown" }
-    let ffi = ffi_out(n.manifest.clone(), r.clone())
+    let ffi = ffi_out(n.manifest, r.clone())
     // Only what the package declares itself is bounded by its grant: the compiler refuses
     // code whose needs exceed `caps`. Access through a service the caller provides is the
     // caller's authority and is reported as indirect, never as beyond the grant.
@@ -179,16 +179,16 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
     let over: Vec<bloodaudit.caps.Cap> = []
     if !n.granted.unlimited {
         // Native code is granted through `allow_ffi`, not through `caps`.
-        let held = if n.granted.allow_ffi { bloodaudit.caps.union(n.granted.caps.clone(), [bloodaudit.caps.Cap.Ffi]) } else { n.granted.caps.clone() }
-        beyond = bloodaudit.caps.minus(r.direct.clone(), held)
-        if ffi is .None { over = bloodaudit.caps.minus(n.granted.caps.clone(), r.direct.clone()) }
+        let held = if n.granted.allow_ffi { bloodaudit.caps.union(n.granted.caps, [bloodaudit.caps.Cap.Ffi]) } else { n.granted.caps.clone() }
+        beyond = bloodaudit.caps.minus(r.direct, held)
+        if ffi is .None { over = bloodaudit.caps.minus(n.granted.caps, r.direct) }
     }
     let notes: Vec<str> = []
     if n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Direct || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Transitive || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.TestOnly {
         notes.push("unlimited: a local package without caps, trusted like your own code")
     }
     if n.granted.unlocked { notes.push("not locked: its contents are not pinned") }
-    if bloodaudit.caps.can_exfiltrate(n.granted.caps.clone()) || bloodaudit.caps.can_exfiltrate(bloodaudit.caps.union(r.direct.clone(), r.indirect_caps())) { notes.push("fs_and_net: it can read files and reach the network") }
+    if bloodaudit.caps.can_exfiltrate(n.granted.caps) || bloodaudit.caps.can_exfiltrate(bloodaudit.caps.union(r.direct, r.indirect_caps())) { notes.push("fs_and_net: it can read files and reach the network") }
     if f.has_main { notes.push("has a main: it is also a program that can be run") }
     let implicit: Vec<str> = []
     if f.timer_lines.len() != 0 { implicit.push("timer") }
@@ -197,7 +197,7 @@ priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, 
         source: SourceOut { kind: n.source.kind.clone(), url: n.source.url.clone(), rev: n.source.rev.clone(), git_ref: n.source.git_ref.clone(), hash: n.source.hash.clone(), path: n.source.path.clone() },
         via: n.via.clone(),
         granted: GrantedOut { unlimited: n.granted.unlimited, caps: n.granted.caps.clone(), allow_ffi: n.granted.allow_ffi, allow_callbacks: n.granted.allow_callbacks.clone(), test_caps: n.granted.test_caps.clone(), unlocked: n.granted.unlocked, grant_via: n.granted.grant_via.clone() },
-        declared: DeclaredOut { status, caps: r.direct.clone(), indirect: indirect_out(r.indirect.clone()), indirect_caps: r.indirect_caps(), demands: demand_out(move r.demands), in_tests: test_caps_of(f), unknown: bloodaudit.scan.sort_strings(unknown) },
+        declared: DeclaredOut { status, caps: r.direct.clone(), indirect: indirect_out(r.indirect), indirect_caps: r.indirect_caps(), demands: demand_out(move r.demands), in_tests: test_caps_of(f), unknown: bloodaudit.scan.sort_strings(unknown) },
         ffi,
         implicit,
         has_main: f.has_main,
@@ -279,4 +279,4 @@ pub fn Report.find(report: Report, name: str) -> Option<PackageOut> {
 pub fn PackageOut.granted_has(p: PackageOut, c: bloodaudit.caps.Cap) -> bool { p.granted.unlimited || p.granted.caps.contains(c) }
 
 /// Capabilities a package's own code reaches, directly or through services it asks for.
-pub fn PackageOut.reaches(p: PackageOut) -> Vec<bloodaudit.caps.Cap> { bloodaudit.caps.union(p.declared.caps.clone(), p.declared.indirect_caps.clone()) }
+pub fn PackageOut.reaches(p: PackageOut) -> Vec<bloodaudit.caps.Cap> { bloodaudit.caps.union(p.declared.caps, p.declared.indirect_caps) }

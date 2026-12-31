@@ -11,7 +11,6 @@ test "caps: set helpers keep the canonical order and drop repeats" {
     assert words(sorted([Cap.Net, Cap.Fs, Cap.Net])) == ["Fs", "Net"]
     assert words(union([Cap.Net], [Cap.Fs, Cap.Net])) == ["Fs", "Net"]
     assert words(minus([Cap.Fs, Cap.Net, Cap.Clock], [Cap.Net])) == ["Fs", "Clock"]
-    assert manifest_list([Cap.Net, Cap.Fs]) == "[.Fs, .Net]"
 }
 
 test "caps: the standard service table" {

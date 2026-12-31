@@ -4,7 +4,7 @@ namespace bloodaudit
 
 /// Run the CLI in-process and capture what it printed and how it exited. The caller
 /// provides the real file system and environment and `std.sys.Stdio.Capture` for output.
-priv fn cli(move args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+priv fn cli(move args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
     std.sys.Stdio.Capture.clear_stdout()
     std.sys.Stdio.Capture.clear_stderr()
     let code = try { run(args)? } catch { e => { std.sys.Stdio.eprintln("bloodaudit: ${e.message}"); e.code } }
@@ -13,17 +13,17 @@ priv fn cli(move args: Vec<str>) -> (u8, str, str) needs { std.sys.Fs, std.sys.E
 
 /// The package `name` of a report; a missing package fails the test.
 priv fn pkg(r: bloodaudit.report.Report, name: str) -> bloodaudit.report.PackageOut {
-    match r.find(name.clone()) {
+    match r.find(name) {
         .Some(p) => p.clone(),
         .None => {
-            assert r.find(name.clone()) is .Some(_)
+            assert r.find(name) is .Some(_)
             r.packages[0].clone()
         }
     }
 }
 
 /// `bloodaudit scan [--json] fixtures/apps/<name>`
-priv fn scan(app: str, json: bool) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.sys.IoError, std.Malformed } {
+priv fn scan(app: str, json: bool) -> (u8, str, str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Stdio.CaptureControl } fails { std.Malformed } {
     let args: Vec<str> = ["scan"]
     if json { args.push("--json") }
     args.push("--cache")
@@ -47,19 +47,19 @@ test "e2e: scan of the basic project is complete and names every package exactly
         assert r.packages.len() == 6
         let netprobe = pkg(r, "netprobe")
         assert netprobe.kind == "direct" && !netprobe.local && netprobe.source.kind == "blood"
-        assert words(netprobe.granted.caps.clone()) == ["Net"] && words(netprobe.declared.caps.clone()) == ["Net"]
+        assert words(netprobe.granted.caps) == ["Net"] && words(netprobe.declared.caps) == ["Net"]
         // Hiding attempts: strings, comments, raw, block and C strings, a char literal.
         assert netprobe.declared.indirect == [] && netprobe.implicit == [] && netprobe.ffi is .None && netprobe.declared.status == "ok"
         assert netprobe.via == [["basic", "netprobe"]]
         let relay = pkg(r, "relay")
-        assert relay.declared.caps == [] && words(relay.declared.indirect_caps.clone()) == ["Fs"] && relay.beyond_grant == []
+        assert relay.declared.caps == [] && words(relay.declared.indirect_caps) == ["Fs"] && relay.beyond_grant == []
         assert relay.declared.indirect.len() == 1 && relay.declared.indirect[0].layer == "basic.Disk" && relay.declared.indirect[0].service == "relay.Store"
         let quiet = pkg(r, "quiet")
-        assert quiet.declared.caps == [] && words(quiet.declared.in_tests.clone()) == ["Net"] && quiet.granted.caps == []
+        assert quiet.declared.caps == [] && words(quiet.declared.in_tests) == ["Net"] && quiet.granted.caps == []
         let hosts = pkg(r, "hosts")
-        assert words(hosts.declared.caps.clone()) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random"]
+        assert words(hosts.declared.caps) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random"]
         let composite = pkg(r, "composite")
-        assert words(composite.declared.caps.clone()) == ["Env", "Clock"] && composite.granted.caps == composite.declared.caps
+        assert words(composite.declared.caps) == ["Env", "Clock"] && composite.granted.caps == composite.declared.caps
         let root = pkg(r, "basic")
         assert root.kind == "root" && root.local && root.granted.unlimited
     }
@@ -72,7 +72,7 @@ test "e2e: every capability, native code and the timer are reported for kitchen"
         let r = report_of(json)?
         assert r.complete
         let all = pkg(r, "allcaps")
-        assert words(all.declared.caps.clone()) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler", "Ffi"]
+        assert words(all.declared.caps) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random", "Db", "Scheduler", "Ffi"]
         assert all.beyond_grant == [] && all.granted.allow_ffi
         match all.ffi.clone() {
             .Some(f) => assert f.uses_libc && !f.uses_unsafe && f.extern_services == [],
@@ -89,7 +89,7 @@ test "e2e: every capability, native code and the timer are reported for kitchen"
         let tick = pkg(r, "tick")
         assert tick.implicit == ["timer"] && tick.declared.caps == []
         let sneaky = pkg(r, "sneaky")
-        assert words(sneaky.beyond_grant.clone()) == ["Fs"] && r.problems.len() == 1 && r.problems[0].starts_with("sneaky:")
+        assert words(sneaky.beyond_grant) == ["Fs"] && r.problems.len() == 1 && r.problems[0].starts_with("sneaky:")
         assert native.beyond_grant == []
     }
 }
@@ -196,13 +196,13 @@ test "e2e: diff against a saved baseline reports the access an upgrade adds" {
         let (_, json, _) = cli(["diff", "--baseline", base.clone(), "--json", "--cache", "fixtures/cache", "fixtures/apps/upgraded"])?
         let d = std.json.decode<bloodaudit.diff.DiffOut>(json)?
         assert d.verdict == "new_access" && d.incomplete == []
-        let kinds = ["${c.package}:${c.kind}:${std.text.join(words(c.caps.clone()), ",")}" for c in d.changes.clone()]
+        let kinds = ["${c.package}:${c.kind}:${std.text.join(words(c.caps), ",")}" for c in d.changes.clone()]
         assert kinds == ["netprobe:declared_caps_added:Fs", "netprobe:granted_caps_added:Fs", "netprobe:implicit_added:", "netprobe:version_changed:"]
         // The same project as its own baseline: nothing changed.
         let (code2, upgraded_json, _) = scan("upgraded", true)?
         assert code2 == EXIT_OK
         let same = t.join("upgraded.json")?
-        std.sys.write_text(same.clone(), upgraded_json)?
+        std.sys.write_text(same, upgraded_json)?
         let (code, out, _) = cli(["diff", "--baseline", same.clone(), "--cache", "fixtures/cache", "fixtures/apps/upgraded"])?
         assert code == EXIT_OK && out.contains("verdict: clean")
         for bad in ["not-json.json", "wrong-schema.json", "other-root.json", "unknown-key.json"] {
@@ -213,7 +213,7 @@ test "e2e: diff against a saved baseline reports the access an upgrade adds" {
         let (code3, cycle_json, _) = scan("cycle", true)?
         assert code3 == EXIT_INCONCLUSIVE
         let cyc = t.join("cycle.json")?
-        std.sys.write_text(cyc.clone(), cycle_json)?
+        std.sys.write_text(cyc, cycle_json)?
         let (code, _, _) = cli(["diff", "--baseline", cyc.clone(), "--cache", "fixtures/cache", "fixtures/apps/cycle"])?
         assert code == EXIT_INCONCLUSIVE
     }
@@ -225,7 +225,7 @@ test "e2e: check enforces a policy with the documented verdicts and exit codes" 
         assert code == EXIT_FINDINGS
         let c = std.json.decode<bloodaudit.policy.CheckResult>(json)?
         assert c.verdict == "fail" && c.incomplete == []
-        let rules = ["${v.package}:${v.rule}:${std.text.join(words(v.caps.clone()), ",")}" for v in c.violations.clone()]
+        let rules = ["${v.package}:${v.rule}:${std.text.join(words(v.caps), ",")}" for v in c.violations.clone()]
         // Report order, canonical capability order.
     assert rules == ["netprobe:cap_not_allowed:Net", "relay:cap_not_allowed:Fs", "composite:cap_not_allowed:Env,Clock", "hosts:cap_not_allowed:Fs,Net,Process,Env,Stdio,Tty,Clock,Random"]
         // A policy that allows what basic's dependencies use passes.
@@ -270,7 +270,7 @@ test "e2e: check enforces a policy with the documented verdicts and exit codes" 
         assert c.verdict == "pass" && c.violations == []
         let (_, json, _) = scan("local", true)?
         let near = pkg(report_of(json)?, "near")
-        assert near.local && near.granted.unlimited && words(near.declared.caps.clone()) == ["Fs"] && near.beyond_grant == []
+        assert near.local && near.granted.unlimited && words(near.declared.caps) == ["Fs"] && near.beyond_grant == []
         for bad in ["misspelled.blood", "two-rules.blood", "bad-cap.blood", "not-json.blood"] {
             let (code, _, err) = cli(["check", "--policy", "fixtures/policies/${bad}", "--cache", "fixtures/cache", "fixtures/apps/basic"])?
             assert code == EXIT_INPUT && err.starts_with("bloodaudit: 'fixtures/policies/${bad}'")
@@ -287,12 +287,12 @@ test "e2e: a workspace audits every member and the packages they reach" {
         let r = report_of(json)?
         assert r.complete && r.toolchain_pin == "0.0.28" && r.root.name == "ws"
         let app = pkg(r, "ws-app")
-        assert app.kind == "member" && app.local && words(app.granted.caps.clone()) == ["Stdio"]
+        assert app.kind == "member" && app.local && words(app.granted.caps) == ["Stdio"]
         let lib = pkg(r, "ws-lib")
         assert lib.kind == "member" && lib.local && lib.granted.unlimited && lib.source.path == "crates/ws-lib"
         let net = pkg(r, "netprobe")
         assert net.kind == "direct" && net.via == [["ws-lib", "netprobe"]] && net.granted.grant_via == ["ws-lib", "netprobe"]
-        assert words(net.granted.caps.clone()) == ["Net"]
+        assert words(net.granted.caps) == ["Net"]
     }
 }
 

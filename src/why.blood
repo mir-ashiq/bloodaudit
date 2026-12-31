@@ -31,6 +31,7 @@ pub struct WhyOut {
 }
 
 /// A target the user asked about.
+@derive(std.Copy)
 pub enum Target { Capability { cap: bloodaudit.caps.Cap }, Native, Timer }
 
 /// Parse the capability word on the command line.
@@ -69,8 +70,8 @@ fn needs_for(w: bloodaudit.scan.World, pkg: str, ns: str, def: str, needs: Vec<s
     let out: Vec<str> = []
     for raw in needs {
         let r = bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }
-        let r = bloodaudit.scan.walk_one(w, move r, pkg, ns, def, raw.clone(), [])
-        if reaches_direct(r.clone(), t) || reaches_indirect(r, t) { out.push(raw.clone()) }
+        let r = bloodaudit.scan.walk_one(w, move r, bloodaudit.scan.Owner { pkg: pkg.clone(), ns: ns.clone(), def: def.clone() }, raw, [])
+        if reaches_direct(r, t) || reaches_indirect(r, t) { out.push(raw.clone()) }
     }
     out
 }
@@ -85,19 +86,19 @@ pub fn callers_of(f: bloodaudit.scan.Facts) -> Graph {
     for s in f.defs {
         if s.in_test_file { continue }
         if s.def.kind is bloodaudit.decls.DefKind.Service || s.def.kind is bloodaudit.decls.DefKind.ExternService { continue }
-        let name = bloodaudit.scan.qualified(s.def.ns.clone(), s.def.name.clone())
+        let name = bloodaudit.scan.qualified(s.def.ns, s.def.name)
         g.names.push(name.clone())
         g.callees.push([])
         if s.def.is_pub && s.def.kind is bloodaudit.decls.DefKind.Fn { g.publics.push(name.clone()) }
     }
     for i in 0..g.names.len() {
-        let site = site_of(f.clone(), g.names[i].clone())
+        let site = site_of(f, g.names[i].clone())
         let caller_ns = site.def.ns.clone()
         let callees: Vec<str> = []
         for c in site.def.calls {
             for j in 0..g.names.len() {
                 if i == j || callees.contains(g.names[j].clone()) { continue }
-                if call_matches(c.name.clone(), g.names[j].clone(), caller_ns.clone()) { callees.push(g.names[j].clone()) }
+                if call_matches(c.name, g.names[j].clone(), caller_ns) { callees.push(g.names[j].clone()) }
             }
         }
         g.callees[i] = callees
@@ -108,7 +109,7 @@ pub fn callers_of(f: bloodaudit.scan.Facts) -> Graph {
 /// The definition site with bloodaudit.scan.qualified name `name`.
 fn site_of(f: bloodaudit.scan.Facts, name: str) -> bloodaudit.scan.DefSite {
     for s in f.defs {
-        if bloodaudit.scan.qualified(s.def.ns.clone(), s.def.name.clone()) == name { return s.clone() }
+        if bloodaudit.scan.qualified(s.def.ns, s.def.name) == name { return s.clone() }
     }
     bloodaudit.scan.DefSite { def: bloodaudit.decls.Def { kind: bloodaudit.decls.DefKind.Fn, name: "", ns: "", target: "", composite: [], needs: [], attrs: [], symbols: [], line: 0, is_pub: false, calls: [], provides: [] }, file: "", in_test_file: false }
 }
@@ -146,7 +147,7 @@ pub fn paths_to(g: Graph, target: str) -> Vec<Vec<str>> {
         let path = queue[head].clone()
         head += 1
         let last = path[path.len() - 1].clone()
-        let step = index_of(g.names.clone(), last)
+        let step = index_of(g.names, last)
         let .Some(si) = step else { continue }
         let callees = g.callees[si].clone()
         for c in move callees {
@@ -170,16 +171,16 @@ fn index_of(names: Vec<str>, name: str) -> Option<u64> {
 pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaudit.graph.Node, target: Target) -> WhyOut {
     let evidence: Vec<EvidenceOut> = []
     let unknown: Vec<str> = []
-    let g = callers_of(f.clone())
+    let g = callers_of(f)
     for s in f.defs {
         if s.in_test_file { continue }
         let d = s.def
         if d.needs.len() == 0 { continue }
-        let def = bloodaudit.scan.qualified(d.ns.clone(), d.name.clone())
-        let r = bloodaudit.scan.walk_needs(w, bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }, pkg.name.clone(), d.ns.clone(), def.clone(), d.needs.clone())
+        let def = bloodaudit.scan.qualified(d.ns, d.name)
+        let r = bloodaudit.scan.walk_needs(w, bloodaudit.scan.Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }, bloodaudit.scan.Owner { pkg: pkg.name.clone(), ns: d.ns.clone(), def: def.clone() }, d.needs)
         // Whatever could not be resolved is reported even when nothing reaches the target.
         for u in r.unknown { unknown.push(u.clone()) }
-        let hits = needs_for(w, pkg.name.clone(), d.ns.clone(), def.clone(), d.needs.clone(), target)
+        let hits = needs_for(w, pkg.name, d.ns, def, d.needs, target)
         if hits.len() == 0 { continue }
         let kind = if d.kind is bloodaudit.decls.DefKind.Layer { "layer" } else { "declared" }
         let path: Vec<str> = [def.clone()]
@@ -197,8 +198,8 @@ pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaud
         path.push(target.word())
         // A needs row that reaches the target only through a layer of the service it
         // names is evidence about that layer, not a declaration of the capability.
-        let is_indirect = !reaches_direct(r.clone(), target) && reaches_indirect(r.clone(), target)
-        evidence.push(EvidenceOut { kind: if is_indirect { "layer" } else { kind }, definition: def.clone(), file: s.file.clone(), line: d.line, needs: hits, path, callers: paths_to(g.clone(), def.clone()) })
+        let is_indirect = !reaches_direct(r, target) && reaches_indirect(r, target)
+        evidence.push(EvidenceOut { kind: if is_indirect { "layer" } else { kind }, definition: def.clone(), file: s.file.clone(), line: d.line, needs: hits, path, callers: paths_to(g, def) })
     }
     // Sources that could not be read or lexed, and graph problems such as a missing lock entry.
     for u in f.unknown { unknown.push(u.clone()) }
@@ -214,7 +215,7 @@ pub fn explain(w: bloodaudit.scan.World, f: bloodaudit.scan.Facts, pkg: bloodaud
         for s in f.defs {
             if s.in_test_file { continue }
             if s.def.kind is bloodaudit.decls.DefKind.ExternService {
-                evidence.push(EvidenceOut { kind: "ffi", definition: bloodaudit.scan.qualified(s.def.ns.clone(), s.def.name.clone()), file: s.file.clone(), line: s.def.line, needs: [], path: ["extern service ${s.def.name}", "ffi"], callers: [] })
+                evidence.push(EvidenceOut { kind: "ffi", definition: bloodaudit.scan.qualified(s.def.ns, s.def.name), file: s.file.clone(), line: s.def.line, needs: [], path: ["extern service ${s.def.name}", "ffi"], callers: [] })
             }
         }
         for site in f.libc_lines {

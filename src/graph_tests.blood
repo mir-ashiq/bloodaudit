@@ -28,12 +28,12 @@ test "graph: a fetched dependency is granted what the lock says and found in the
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("app")?
         let cache = t.join("cache")?
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", version: \"0.1.0\", deps: [Dep { name: \"schedule\", source: .Blood, caps: [.Clock] }] }")?
-        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [LockedDep { name: \"schedule\", url: \"https://github.com/anomalyco/blood.git\", version: \"0.1.0\", ref: \"refs/tags/v0.0.28\", commit: \"c3b7430d145ebedb7248e0b92a86780d14c8c211\", hash: \"${H1}\", path: \"pkg/schedule\", caps: [.Clock] }] }")?
-        let pkg = std.path.join(cache.clone(), "0000000000000000000000000000000000000000000000000000000000000001")
-        put(std.path.join(pkg.clone(), "package.blood"), "Package { name: \"schedule\", version: \"0.1.0\", src: \".\", caps: [.Clock] }")?
-        put(std.path.join(pkg.clone(), "run.blood"), "namespace schedule\n\npub fn retry() -> u64 needs { std.sys.Clock } { 1 }\n")?
-        let p = load(root.clone(), cache.clone())?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", version: \"0.1.0\", deps: [Dep { name: \"schedule\", source: .Blood, caps: [.Clock] }] }")?
+        put(std.path.join(root, "package.lock"), "Lock { deps: [LockedDep { name: \"schedule\", url: \"https://github.com/anomalyco/blood.git\", version: \"0.1.0\", ref: \"refs/tags/v0.0.28\", commit: \"c3b7430d145ebedb7248e0b92a86780d14c8c211\", hash: \"${H1}\", path: \"pkg/schedule\", caps: [.Clock] }] }")?
+        let pkg = std.path.join(cache, "0000000000000000000000000000000000000000000000000000000000000001")
+        put(std.path.join(pkg, "package.blood"), "Package { name: \"schedule\", version: \"0.1.0\", src: \".\", caps: [.Clock] }")?
+        put(std.path.join(pkg, "run.blood"), "namespace schedule\n\npub fn retry() -> u64 needs { std.sys.Clock } { 1 }\n")?
+        let p = load(root.clone(), cache)?
         assert p.nodes.len() == 2
         assert p.toolchain == "" && p.lock is .Some(_) && p.workspace is .None
         let n = node(p, "schedule")
@@ -53,10 +53,10 @@ test "graph: a transitive dependency is reached through its parent and approved 
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("app")?
         let cache = t.join("cache")?
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"http\", source: .Blood, caps: [.Net] }], grants: [Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }] }")?
-        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [\n  LockedDep { name: \"http\", version: \"0.2.0\", hash: \"${H1}\", path: \"pkg/http\", rev: \"aaaa\", deps: [\"tls.io\"], caps: [.Net] }\n  LockedDep { name: \"tls.io\", version: \"0.1.0\", hash: \"${H2}\", path: \"pkg/tls/io\", rev: \"bbbb\", deps: [], caps: [.Fs, .Net], allow_ffi: true, allow_callbacks: [\"on_handshake\"] }\n] }")?
-        put(std.path.join(std.path.join(cache.clone(), "0000000000000000000000000000000000000000000000000000000000000001"), "package.blood"), "Package { name: \"http\", version: \"0.2.0\", deps: [Dep { name: \"tls.io\", source: .Blood }] }")?
-        let p = load(root.clone(), cache.clone())?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"http\", source: .Blood, caps: [.Net] }], grants: [Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }] }")?
+        put(std.path.join(root, "package.lock"), "Lock { deps: [\n  LockedDep { name: \"http\", version: \"0.2.0\", hash: \"${H1}\", path: \"pkg/http\", rev: \"aaaa\", deps: [\"tls.io\"], caps: [.Net] }\n  LockedDep { name: \"tls.io\", version: \"0.1.0\", hash: \"${H2}\", path: \"pkg/tls/io\", rev: \"bbbb\", deps: [], caps: [.Fs, .Net], allow_ffi: true, allow_callbacks: [\"on_handshake\"] }\n] }")?
+        put(std.path.join(std.path.join(cache, "0000000000000000000000000000000000000000000000000000000000000001"), "package.blood"), "Package { name: \"http\", version: \"0.2.0\", deps: [Dep { name: \"tls.io\", source: .Blood }] }")?
+        let p = load(root.clone(), cache)?
         assert p.nodes.len() == 3
         assert kind_of(p, "http") == "direct" && kind_of(p, "tls.io") == "transitive"
         let tls = node(p, "tls.io")
@@ -74,8 +74,8 @@ test "graph: a test dependency is test-only and never widens into the ordinary g
         let t = std.test.TempDir.with_prefix("ba-graph")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("app")?
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", test_deps: [Dep { name: \"verify\", source: .Blood, caps: [.Stdio] }] }")?
-        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [LockedDep { name: \"verify\", version: \"1.0.0\", hash: \"${H1}\", rev: \"r\", test_only: true, caps: [.Stdio] }] }")?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", test_deps: [Dep { name: \"verify\", source: .Blood, caps: [.Stdio] }] }")?
+        put(std.path.join(root, "package.lock"), "Lock { deps: [LockedDep { name: \"verify\", version: \"1.0.0\", hash: \"${H1}\", rev: \"r\", test_only: true, caps: [.Stdio] }] }")?
         let p = load(root.clone(), t.join("none")?)?
         assert kind_of(p, "verify") == "test_only"
         assert node(p, "verify").via == [["app", "verify"]]
@@ -86,17 +86,17 @@ test "graph: workspace members are local, and unlimited unless they declare caps
         let t = std.test.TempDir.with_prefix("ba-graph")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("ws")?
-        put(std.path.join(root.clone(), "workspace.blood"), "Workspace { members: [\"app\", \"libs/*\", \"deep/**\"], toolchain: \"0.0.28\" }")?
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"ws\" }")?
-        put(std.path.join(std.path.join(root.clone(), "app"), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"pure\" }, Dep { name: \"capped\", caps: [.Fs] }, Dep { name: \"native\", allow_ffi: true }, Dep { name: \"deep.leaf\" }, Dep { name: \"ghost\" }] }")?
-        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "libs/pure"))?
-        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "libs/capped"))?
-        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "libs/native"))?
-        std.sys.Fs.make_dir_all(std.path.join(root.clone(), "deep/a/b/leaf"))?
-        std.sys.write_text(std.path.join(root.clone(), "libs/pure/package.blood"), "Package { name: \"pure\" }")?
-        std.sys.write_text(std.path.join(root.clone(), "libs/capped/package.blood"), "Package { name: \"capped\", caps: [.Fs, .Net] }")?
-        std.sys.write_text(std.path.join(root.clone(), "libs/native/package.blood"), "Package { name: \"native\", ffi: Ffi { symbols: [\"getpid\"] } }")?
-        std.sys.write_text(std.path.join(root.clone(), "deep/a/b/leaf/package.blood"), "Package { name: \"deep.leaf\" }")?
+        put(std.path.join(root, "workspace.blood"), "Workspace { members: [\"app\", \"libs/*\", \"deep/**\"], toolchain: \"0.0.28\" }")?
+        put(std.path.join(root, "package.blood"), "Package { name: \"ws\" }")?
+        put(std.path.join(std.path.join(root, "app"), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"pure\" }, Dep { name: \"capped\", caps: [.Fs] }, Dep { name: \"native\", allow_ffi: true }, Dep { name: \"deep.leaf\" }, Dep { name: \"ghost\" }] }")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "libs/pure"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "libs/capped"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "libs/native"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "deep/a/b/leaf"))?
+        std.sys.write_text(std.path.join(root, "libs/pure/package.blood"), "Package { name: \"pure\" }")?
+        std.sys.write_text(std.path.join(root, "libs/capped/package.blood"), "Package { name: \"capped\", caps: [.Fs, .Net] }")?
+        std.sys.write_text(std.path.join(root, "libs/native/package.blood"), "Package { name: \"native\", ffi: Ffi { symbols: [\"getpid\"] } }")?
+        std.sys.write_text(std.path.join(root, "deep/a/b/leaf/package.blood"), "Package { name: \"deep.leaf\" }")?
         let p = load(root.clone(), t.join("none")?)?
         assert p.toolchain == "0.0.28" && p.workspace is .Some(_)
         let pure = node(p, "pure")
@@ -119,20 +119,20 @@ test "graph: a path dependency inside the project is local; one outside is refus
         let t = std.test.TempDir.with_prefix("ba-graph")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("app")?
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"near\", source: .Path { path: \"near\" } }] }")?
-        put(std.path.join(std.path.join(root.clone(), "near"), "package.blood"), "Package { name: \"near\", version: \"2.0.0\" }")?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"near\", source: .Path { path: \"near\" } }] }")?
+        put(std.path.join(std.path.join(root, "near"), "package.blood"), "Package { name: \"near\", version: \"2.0.0\" }")?
         let p = load(root.clone(), t.join("none")?)?
         let near = node(p, "near")
         assert near.local && near.version == "2.0.0" && near.source.kind == "path" && near.source.path == "near"
         // A relative path is followed where it leads: `../far` is `t/far`, which has no
         // package.blood, so the package is unknown. An absolute path is never followed.
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"../far\" } }] }")?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"../far\" } }] }")?
         let none = t.join("none")?
-        let p2 = load(root.clone(), none.clone())?
+        let p2 = load(root.clone(), none)?
         let far = node(p2, "far")
         assert far.local && far.problems.len() == 1 && far.problems[0].contains("no package.blood")
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"/etc\" } }] }")?
-        let p3 = load(root.clone(), none.clone())?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"far\", source: .Path { path: \"/etc\" } }] }")?
+        let p3 = load(root.clone(), none)?
         let etc = node(p3, "far")
         assert etc.problems.len() == 1 && etc.problems[0].contains("not a relative path") && etc.src_dir is .None
     }
@@ -143,7 +143,7 @@ test "graph: a declared dependency without a lock entry is unlocked, never grant
         let t = std.test.TempDir.with_prefix("ba-graph")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("app")?
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"ghost\", source: .Blood, caps: [.Net] }] }")?
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"ghost\", source: .Blood, caps: [.Net] }] }")?
         let p = load(root.clone(), t.join("none")?)?
         let g = node(p, "ghost")
         assert g.granted.unlocked && g.problems.len() == 1 && g.problems[0].contains("no package.lock")
@@ -155,18 +155,18 @@ test "graph: malformed data files name the file and the problem" {
         let t = std.test.TempDir.with_prefix("ba-graph")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("app")?
-        std.sys.Fs.make_dir_all(root.clone())?
+        std.sys.Fs.make_dir_all(root)?
         let none = t.join("none")?
-        let e1 = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        let e1 = try { let _ = load(root.clone(), none)?; Option<ProjectError>.None } catch { e => .Some(e) }
         let .Some(missing) = e1 else { assert false; return }
         assert missing.file.ends_with("package.blood") && missing.what.contains("missing")
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"x\", source: .Blood, caps: [.Rocket] }] }")?
-        let e2 = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"x\", source: .Blood, caps: [.Rocket] }] }")?
+        let e2 = try { let _ = load(root.clone(), none)?; Option<ProjectError>.None } catch { e => .Some(e) }
         let .Some(bad) = e2 else { assert false; return }
         assert bad.what.contains("unknown capability")
-        put(std.path.join(root.clone(), "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"x\", source: .Blood }] }")?
-        put(std.path.join(root.clone(), "package.lock"), "Lock { deps: [LockedDep { name: \"x\" }] }")?
-        let e3 = try { let _ = load(root.clone(), none.clone())?; Option<ProjectError>.None } catch { e => .Some(e) }
+        put(std.path.join(root, "package.blood"), "Package { name: \"app\", deps: [Dep { name: \"x\", source: .Blood }] }")?
+        put(std.path.join(root, "package.lock"), "Lock { deps: [LockedDep { name: \"x\" }] }")?
+        let e3 = try { let _ = load(root.clone(), none)?; Option<ProjectError>.None } catch { e => .Some(e) }
         let .Some(lockerr) = e3 else { assert false; return }
         assert lockerr.file.ends_with("package.lock")
     }
@@ -176,14 +176,14 @@ test "graph: member patterns and the cache path" {
         let t = std.test.TempDir.with_prefix("ba-graph")?
         defer std.test.TempDir.close_quiet(move t)
         let root = t.join("ws")?
-        put(std.path.join(std.path.join(root.clone(), "one"), "package.blood"), "Package { name: \"one\" }")?
-        put(std.path.join(std.path.join(root.clone(), "group"), "a/package.blood"), "Package { name: \"a\" }")?
-        put(std.path.join(std.path.join(root.clone(), "group"), "b/package.blood"), "Package { name: \"b\" }")?
-        put(std.path.join(std.path.join(root.clone(), "group"), "b/c/package.blood"), "Package { name: \"c\" }")?
-        assert member_dirs(root.clone(), "one") == ["one"]
-        assert member_dirs(root.clone(), "group/*") == ["group/a", "group/b"]
-        assert member_dirs(root.clone(), "group/**") == ["group/a", "group/b", "group/b/c"]
-        assert member_dirs(root.clone(), "missing") == []
+        put(std.path.join(std.path.join(root, "one"), "package.blood"), "Package { name: \"one\" }")?
+        put(std.path.join(std.path.join(root, "group"), "a/package.blood"), "Package { name: \"a\" }")?
+        put(std.path.join(std.path.join(root, "group"), "b/package.blood"), "Package { name: \"b\" }")?
+        put(std.path.join(std.path.join(root, "group"), "b/c/package.blood"), "Package { name: \"c\" }")?
+        assert member_dirs(root, "one") == ["one"]
+        assert member_dirs(root, "group/*") == ["group/a", "group/b"]
+        assert member_dirs(root, "group/**") == ["group/a", "group/b", "group/b/c"]
+        assert member_dirs(root, "missing") == []
         assert cache_dir("/base", "blake3:abcd") == "/base/abcd"
         assert cache_dir("/base", "abcd") == "/base/abcd"
         let chains = sort_chains([["app", "z"], ["app", "a", "b"], ["app", "a"]])

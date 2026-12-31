@@ -21,7 +21,7 @@ fn report_with(move packages: Vec<bloodaudit.report.PackageOut>) -> bloodaudit.r
     }
 }
 
-fn kinds(d: bloodaudit.diff.DiffOut) -> Vec<str> { ["${c.package}:${c.kind}:${std.text.join(bloodaudit.caps.words(c.caps.clone()), ",")}" for c in d.changes.clone()] }
+fn kinds(d: bloodaudit.diff.DiffOut) -> Vec<str> { ["${c.package}:${c.kind}:${std.text.join(bloodaudit.caps.words(c.caps), ",")}" for c in d.changes.clone()] }
 
 test "diff: a package that gains a grant, a declaration, ffi or the timer adds access" {
     let base = report_with([mk("a", "1.0.0", [bloodaudit.caps.Cap.Fs], [bloodaudit.caps.Cap.Fs], [])])
@@ -98,13 +98,13 @@ test "policy: defaults grant nothing, rules override, unknown fields and duplica
     let p = bloodaudit.policy.parse_policy("Audit { }")?
     assert p.max_caps == [] && p.allow_ffi == false && p.allow_timer == false && p.allow_unlimited == false && p.fail_on_unknown && p.include_tests == false && p.deps == []
     let p = bloodaudit.policy.parse_policy("/// doc\nAudit {\n    max_caps: [.Fs, .Net]\n    allow_timer: true\n    deps: [Dep { name: \"http\", caps: [.Process] }, Dep { name: \"tls\", allow_ffi: true }]\n}\n")?
-    assert bloodaudit.caps.words(p.max_caps.clone()) == ["Fs", "Net"] && p.allow_timer && !p.allow_ffi && p.deps.len() == 2
+    assert bloodaudit.caps.words(p.max_caps) == ["Fs", "Net"] && p.allow_timer && !p.allow_ffi && p.deps.len() == 2
     let a = p.allowance("http")
-    assert bloodaudit.caps.words(a.caps.clone()) == ["Process"] && !a.allow_ffi && a.by_rule
+    assert bloodaudit.caps.words(a.caps) == ["Process"] && !a.allow_ffi && a.by_rule
     let a = p.allowance("tls")
     assert a.allow_ffi && a.caps == [] && a.by_rule
     let a = p.allowance("other")
-    assert bloodaudit.caps.words(a.caps.clone()) == ["Fs", "Net"] && a.by_rule == false
+    assert bloodaudit.caps.words(a.caps) == ["Fs", "Net"] && a.by_rule == false
     for bad in ["Audit { max_cap: [.Net] }", "Audit { deps: [Dep { name: \"a\", caps: [] }, Dep { name: \"a\" }] }", "Audit { max_caps: [.Network] }", "Audit { max_caps: \"Net\" }", "Audit { deps: [Dep { caps: [.Net] }] }", "Audit { deps: [Dep { name: \"9x\" }] }", "Policy { }", "{ \"max_caps\": [] }", "Audit { allow_ffi: yes }"] {
         let r = try { let _ = bloodaudit.policy.parse_policy(bad.clone())?; "" } catch { e => e.what.clone() }
         assert r.len() != 0
@@ -153,7 +153,7 @@ test "policy: unknown packages are incomplete only when the policy fails on unkn
     unl.granted.unlocked = true
     let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { }")?, report_with([u.clone(), unl.clone()]))
     assert r.verdict == "incomplete" && r.violations == []
-    assert std.text.join(["${i.package}: ${std.text.join(i.reasons.clone(), "; ")}" for i in r.incomplete.clone()], " | ") == "ghost: not in the package cache | unlocked: is not pinned by package.lock"
+    assert std.text.join(["${i.package}: ${std.text.join(i.reasons, "; ")}" for i in r.incomplete.clone()], " | ") == "ghost: not in the package cache | unlocked: is not pinned by package.lock"
     let r = bloodaudit.policy.check(bloodaudit.policy.parse_policy("Audit { fail_on_unknown: false }")?, report_with([u.clone(), unl.clone()]))
     assert r.verdict == "pass" && r.incomplete.len() == 2
     // A violation is still reported next to an unknown package.
@@ -194,14 +194,14 @@ test "why: shortest call paths from public functions, at most three, without cyc
         callees: [["p.mid", "p.leaf"], ["p.mid"], ["p.leaf"], [], ["p.alone"], ["p.selfish"]],
         publics: ["p.pub_a", "p.pub_b", "p.selfish"],
     }
-    let paths = bloodaudit.why.paths_to(g.clone(), "p.leaf")
-    assert std.text.join(["${std.text.join(x.clone(), ">")}" for x in paths.clone()], " ") == "p.pub_a>p.leaf p.pub_a>p.mid>p.leaf p.pub_b>p.mid>p.leaf"
-    assert bloodaudit.why.paths_to(g.clone(), "p.pub_a") == []
-    assert bloodaudit.why.paths_to(g.clone(), "p.selfish") == []
-    assert bloodaudit.why.paths_to(g.clone(), "p.nowhere") == []
+    let paths = bloodaudit.why.paths_to(g, "p.leaf")
+    assert std.text.join(["${std.text.join(x, ">")}" for x in paths.clone()], " ") == "p.pub_a>p.leaf p.pub_a>p.mid>p.leaf p.pub_b>p.mid>p.leaf"
+    assert bloodaudit.why.paths_to(g, "p.pub_a") == []
+    assert bloodaudit.why.paths_to(g, "p.selfish") == []
+    assert bloodaudit.why.paths_to(g, "p.nowhere") == []
     // A cycle between mid and selfish never loops.
     let g2 = bloodaudit.why.Graph { names: ["p.pub", "p.mid", "p.back"], callees: [["p.mid"], ["p.back"], ["p.mid"]], publics: ["p.pub"] }
-    assert std.text.join(["${std.text.join(x.clone(), ">")}" for x in bloodaudit.why.paths_to(g2, "p.back").clone()], " ") == "p.pub>p.mid>p.back"
+    assert std.text.join(["${std.text.join(x, ">")}" for x in bloodaudit.why.paths_to(g2, "p.back").clone()], " ") == "p.pub>p.mid>p.back"
 }
 
 test "why: the call graph is built from the declarations of a package" {
@@ -209,28 +209,28 @@ test "why: the call graph is built from the declarations of a package" {
         ("lib.blood", "namespace p\n\npub fn run() { helper(1) }\npriv fn helper(x: u64) { leaf(x) }\npriv fn leaf(x: u64) { helper(x) }\n"),
         ("other.blood", "namespace p.q\n\npub fn helper(x: u64) { () }\n"),
         ("lib_tests.blood", "namespace p\n\npub fn fake() { helper(2) }\n"),
-    ])?
+    ])
     let g = bloodaudit.why.callers_of(facts)
     let names = g.names.clone()
     // In declaration order: lib.blood before other.blood, each file top to bottom.
-    assert std.text.join(names.clone(), " ") == "p.run p.helper p.leaf p.q.helper"
-    assert std.text.join(g.publics.clone(), " ") == "p.run p.q.helper"
+    assert std.text.join(names, " ") == "p.run p.helper p.leaf p.q.helper"
+    assert std.text.join(g.publics, " ") == "p.run p.q.helper"
     let i = pos_of(names, "p.run")
     assert std.text.join(g.callees[i].clone(), " ") == "p.helper"
     let i = pos_of(names, "p.helper")
     // `helper(x)` inside `helper` is a self call and not an edge; `leaf` is.
     assert std.text.join(g.callees[i].clone(), " ") == "p.leaf"
-    assert std.text.join(["${std.text.join(x.clone(), ">")}" for x in bloodaudit.why.paths_to(g, "p.leaf").clone()], " ") == "p.run>p.helper>p.leaf"
+    assert std.text.join(["${std.text.join(x, ">")}" for x in bloodaudit.why.paths_to(g, "p.leaf").clone()], " ") == "p.run>p.helper>p.leaf"
 }
 
 test "render: pretty printing only adds whitespace and keeps strings and empty containers" {
     let j = "{\"a\":[1,2,{\"b\":\"x\\\"y{}\",\"c\":{},\"d\":[]},null,true,\"\\\"\"]}"
     let p = bloodaudit.render.pretty(j)
     assert p.contains("\n  \"a\": [\n    1,\n    2,\n    {\n      \"b\": \"x\\\"y{}\",\n      \"c\": {},\n      \"d\": []\n    },\n    null,\n    true,\n    \"\\\"\"\n  ]\n}")
-    // Removing the newlines, indentation and the space after a colon outside strings gives the input back.
-    let compact = bloodaudit.render.compact(p)
-    assert compact == j
-    assert bloodaudit.render.pretty("\"{}\"") == "\"{}\"" && bloodaudit.render.pretty("") == "" && bloodaudit.render.compact("") == ""
+    // The same JSON value, by the standard reader, and the same compact text when shown.
+    assert std.json.decode<std.json.Value>(p)? == std.json.decode<std.json.Value>(j)?
+    assert "${std.json.decode<std.json.Value>(p)?}" == j
+    assert bloodaudit.render.pretty("\"{}\"") == "\"{}\"" && bloodaudit.render.pretty("") == ""
 }
 
 test "render: the scan text explains itself and never hides an unknown package" {
@@ -243,7 +243,7 @@ test "render: the scan text explains itself and never hides an unknown package" 
     root.granted.unlimited = true
     let r = report_with([root, u, mk("net", "1.0.0", [bloodaudit.caps.Cap.Net], [bloodaudit.caps.Cap.Net], [])])
     r.complete = false
-    let text = bloodaudit.render.scan_text(r.clone())
+    let text = bloodaudit.render.scan_text(r)
     assert text.contains("complete: no") && text.contains("INCOMPLETE: 1 package(s)") && text.contains("UNKNOWN") && text.contains("not in the package cache")
     assert text.contains("UNLIMITED") && text.contains("granted  what package.blood")
     // Exit code follows the report: incomplete wins over definite findings.

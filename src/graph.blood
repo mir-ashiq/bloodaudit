@@ -5,6 +5,7 @@
 namespace bloodaudit.graph
 
 /// How a package relates to the audited root.
+@derive(std.Copy)
 pub enum NodeKind { Root, Member, Direct, Transitive, TestOnly }
 
 /// Where a package's sources come from, for the report.
@@ -73,17 +74,17 @@ priv fn to_project_err(file: str, e: bloodaudit.manifest.ManifestError) -> Proje
 /// Read a package manifest in `dir`, reporting errors as project errors.
 pub fn parse_manifest_at(dir: str, move text: str) -> bloodaudit.manifest.PackageManifest fails { ProjectError } {
     let file = std.path.join(dir, "package.blood")
-    try { bloodaudit.manifest.parse_package(file.clone(), move text)? } catch { e => fail to_project_err(file, e) }
+    try { bloodaudit.manifest.parse_package(file, move text)? } catch { e => fail to_project_err(file, e) }
 }
 
 pub fn parse_workspace_at(dir: str, move text: str) -> bloodaudit.manifest.Workspace fails { ProjectError } {
     let file = std.path.join(dir, "workspace.blood")
-    try { bloodaudit.manifest.parse_workspace(file.clone(), move text)? } catch { e => fail to_project_err(file, e) }
+    try { bloodaudit.manifest.parse_workspace(file, move text)? } catch { e => fail to_project_err(file, e) }
 }
 
 pub fn parse_lock_at(dir: str, move text: str) -> bloodaudit.manifest.PackageLock fails { ProjectError } {
     let file = std.path.join(dir, "package.lock")
-    try { bloodaudit.manifest.parse_lock(file.clone(), move text)? } catch { e => fail to_project_err(file, e) }
+    try { bloodaudit.manifest.parse_lock(file, move text)? } catch { e => fail to_project_err(file, e) }
 }
 
 /// Parse a manifest, keeping the message instead of raising it.
@@ -99,8 +100,8 @@ pub fn exists(path: str) -> bool needs { std.sys.Fs } {
 /// Read one text file, or `.None` when it does not exist.
 pub fn read_opt(dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { ProjectError } {
     let path = std.path.join(dir, name)
-    if !exists(path.clone()) { return .None }
-    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+    if !exists(path) { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { kind, .. } => fail ProjectError { file: path, line: 0, what: "cannot be read: ${kind}" },
         std.Malformed { at } => fail ProjectError { file: path, line: 0, what: "is not UTF-8 text (byte ${at})" }
     }
@@ -128,16 +129,16 @@ pub fn package_dirs(base: str, rel: str, deep: bool) -> Vec<str> needs { std.sys
         head += 1
         // A directory that is a package counts, and in `deep` mode its subdirectories
         // are still walked: Blood's own `pkg/**` holds `pkg/ui` and `pkg/ui/web`.
-        if exists(std.path.join(std.path.join(base, cur.clone()), "package.blood")) { out.push(cur.clone()) }
+        if exists(std.path.join(std.path.join(base, cur), "package.blood")) { out.push(cur.clone()) }
         if !deep && cur != rel { continue }
         if !deep && cur == rel {
-            for name in move subdirs(std.path.join(base, cur.clone())) {
+            for name in move subdirs(std.path.join(base, cur)) {
                 let child = if cur == "" { name.clone() } else { "${cur}/${name}" }
-                if exists(std.path.join(std.path.join(base, child.clone()), "package.blood")) { out.push(child) }
+                if exists(std.path.join(std.path.join(base, child), "package.blood")) { out.push(child) }
             }
             continue
         }
-        for name in move subdirs(std.path.join(base, cur.clone())) {
+        for name in move subdirs(std.path.join(base, cur)) {
             walk.push(if cur == "" { name.clone() } else { "${cur}/${name}" })
         }
     }
@@ -149,11 +150,10 @@ pub fn package_dirs(base: str, rel: str, deep: bool) -> Vec<str> needs { std.sys
 pub fn member_dirs(root: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
     let none: Vec<str> = []
     if pattern == "" { return none }
-    let slash: u64 = pattern.len()
     for i in 0..pattern.len() {
         if pattern.byte(i) == '/' && i + 1 < pattern.len() && pattern.byte(i + 1) == '*' { return member_globs(root, pattern, i) }
     }
-    if exists(std.path.join(root, pattern.clone())) { [pattern.clone()] } else { none }
+    if exists(std.path.join(root, pattern)) { [pattern.clone()] } else { none }
 }
 
 /// The member directories for `base/*` or `base/**`.
@@ -206,7 +206,7 @@ priv fn lock_find(lock: bloodaudit.manifest.PackageLock, name: str) -> Option<bl
 
 /// Chains sorted by their joined names, so the output is deterministic.
 pub fn sort_chains(move chains: Vec<Vec<str>>) -> Vec<Vec<str>> {
-    let keys: Vec<str> = [std.text.join(c.clone(), "\u{1}") for c in chains.clone()]
+    let keys: Vec<str> = [std.text.join(c, "\u{1}") for c in chains.clone()]
     let sorted: Vec<Vec<str>> = []
     let used: Vec<bool> = [false for _ in keys]
     for _ in keys {
@@ -227,11 +227,11 @@ priv struct Ctx { root_dir: str, members: Vec<str>, base: str, lock: Option<bloo
 /// The directory of the workspace member named `name`.
 priv fn find_member_dir(ctx: Ctx, name: str) -> Option<str> needs { std.sys.Fs } fails { ProjectError } {
     for pattern in ctx.members {
-        for dir in move member_dirs(ctx.root_dir.clone(), pattern.clone()) {
-            let full = std.path.join(ctx.root_dir.clone(), dir)
-            let text = read_opt(full.clone(), "package.blood")?
+        for dir in move member_dirs(ctx.root_dir, pattern) {
+            let full = std.path.join(ctx.root_dir, dir)
+            let text = read_opt(full, "package.blood")?
             let .Some(text) = text else { continue }
-            match try_manifest(full.clone(), move text) {
+            match try_manifest(full, move text) {
                 .Ok(m) => {
                     if m.name == name { return .Some(full) }
                 }
@@ -245,16 +245,16 @@ priv fn find_member_dir(ctx: Ctx, name: str) -> Option<str> needs { std.sys.Fs }
 /// Load the project at `root_dir` and build its graph. `cache_override` names the
 /// fetched-package cache directory; `""` uses `cache_base()`.
 pub fn load(move root_dir: str, cache_override: str) -> Project needs { std.sys.Fs, std.sys.Env } fails { ProjectError } {
-    let manifest = match read_opt(root_dir.clone(), "package.blood")? {
-        .Some(text) => parse_manifest_at(root_dir.clone(), move text)?,
-        .None => fail ProjectError { file: std.path.join(root_dir.clone(), "package.blood"), line: 0, what: "missing: bloodaudit needs a package.blood" }
+    let manifest = match read_opt(root_dir, "package.blood")? {
+        .Some(text) => parse_manifest_at(root_dir, move text)?,
+        .None => fail ProjectError { file: std.path.join(root_dir, "package.blood"), line: 0, what: "missing: bloodaudit needs a package.blood" }
     }
-    let workspace = match read_opt(root_dir.clone(), "workspace.blood")? {
-        .Some(text) => Option<bloodaudit.manifest.Workspace>.Some(parse_workspace_at(root_dir.clone(), move text)?),
+    let workspace = match read_opt(root_dir, "workspace.blood")? {
+        .Some(text) => Option<bloodaudit.manifest.Workspace>.Some(parse_workspace_at(root_dir, move text)?),
         .None => Option<bloodaudit.manifest.Workspace>.None
     }
-    let lock = match read_opt(root_dir.clone(), "package.lock")? {
-        .Some(text) => Option<bloodaudit.manifest.PackageLock>.Some(parse_lock_at(root_dir.clone(), move text)?),
+    let lock = match read_opt(root_dir, "package.lock")? {
+        .Some(text) => Option<bloodaudit.manifest.PackageLock>.Some(parse_lock_at(root_dir, move text)?),
         .None => Option<bloodaudit.manifest.PackageLock>.None
     }
     let grants = match workspace.clone() {
@@ -276,26 +276,26 @@ pub fn load(move root_dir: str, cache_override: str) -> Project needs { std.sys.
         name: manifest.name.clone(), kind: NodeKind.Root, version: manifest.version.clone(),
         source: SrcInfo { kind: "workspace", url: "", rev: "", git_ref: "", hash: "", path: "" },
         via: [],
-        granted: Granted { unlimited: true, caps: [], allow_ffi: manifest.ffi is .Some(_), allow_callbacks: [], test_caps: bloodaudit.caps.words(manifest.test_caps.clone()), grant_via: [], unlocked: false },
+        granted: Granted { unlimited: true, caps: [], allow_ffi: manifest.ffi is .Some(_), allow_callbacks: [], test_caps: bloodaudit.caps.words(manifest.test_caps), grant_via: [], unlocked: false },
         manifest: .Some(manifest.clone()), src_dir: .Some(root_dir.clone()), local: true, problems: []
     })
     // Every workspace member is a starting point too: a workspace's dependencies are
     // its members' dependencies, each reached through the member that declares it.
     for pattern in ctx.members.clone() {
-        for dir in move member_dirs(ctx.root_dir.clone(), pattern.clone()) {
-            let full = std.path.join(ctx.root_dir.clone(), dir.clone())
-            let text = read_opt(full.clone(), "package.blood")?
+        for dir in move member_dirs(ctx.root_dir, pattern) {
+            let full = std.path.join(ctx.root_dir, dir)
+            let text = read_opt(full, "package.blood")?
             match text {
                 .None => continue,
                 .Some(text) => {
-                    let m = parse_manifest_at(full.clone(), move text)?
+                    let m = parse_manifest_at(full, move text)?
                     if m.name == manifest.name { continue }
                     let caps: Vec<bloodaudit.caps.Cap> = m.caps.clone() ?? []
                     nodes.push(Node {
                         name: m.name.clone(), kind: NodeKind.Member, version: m.version.clone(),
                         source: SrcInfo { kind: "workspace", url: "", rev: "", git_ref: "", hash: "", path: dir.clone() },
                         via: [[m.name.clone()]],
-                        granted: Granted { unlimited: m.caps is .None, caps, allow_ffi: m.ffi is .Some(_), allow_callbacks: [], test_caps: bloodaudit.caps.words(m.test_caps.clone()), grant_via: [], unlocked: false },
+                        granted: Granted { unlimited: m.caps is .None, caps, allow_ffi: m.ffi is .Some(_), allow_callbacks: [], test_caps: bloodaudit.caps.words(m.test_caps), grant_via: [], unlocked: false },
                         manifest: .Some(m), src_dir: .Some(full.clone()), local: true, problems: []
                     })
                 }
@@ -313,10 +313,10 @@ pub fn load(move root_dir: str, cache_override: str) -> Project needs { std.sys.
         let .Some(parent) = graph_find(nodes, current) else { continue }
         if parent.kind is NodeKind.Member && parent.local == false { continue }
         let root_parent = parent.kind is NodeKind.Root || parent.kind is NodeKind.Member
-        let ordinary = node_deps(parent.clone(), root_parent)
-        let tests = node_test_deps(parent.clone(), root_parent)
-        for d in ordinary { add_dep(ctx.clone(), mut nodes, mut queue, parent.clone(), d, false)? }
-        for d in tests { add_dep(ctx.clone(), mut nodes, mut queue, parent.clone(), d, root_parent)? }
+        let ordinary = node_deps(parent, root_parent)
+        let tests = node_test_deps(parent, root_parent)
+        for d in ordinary { add_dep(ctx, mut nodes, mut queue, parent, d, false)? }
+        for d in tests { add_dep(ctx, mut nodes, mut queue, parent, d, root_parent)? }
     }
     for i in 0..nodes.len() {
         if nodes[i].kind is NodeKind.Root { continue }
@@ -356,7 +356,7 @@ pub fn add_dep(ctx: Ctx, mut nodes: Vec<Node>, mut queue: Vec<str>, parent: Node
     let parent_chain: Vec<str> = if parent.kind is NodeKind.Root { [ctx.root_name.clone()] } else if parent.kind is NodeKind.Member { [parent.name.clone()] } else { parent.via[0].clone() }
     let chain = parent_chain.clone()
     chain.push(spec.name.clone())
-    if index_of(nodes, spec.name.clone()) is .Some(_) {
+    if index_of(nodes, spec.name) is .Some(_) {
         merge_dep(mut nodes, mut queue, spec, chain, from_test)
         return
     }
@@ -378,7 +378,7 @@ pub fn add_dep(ctx: Ctx, mut nodes: Vec<Node>, mut queue: Vec<str>, parent: Node
 }
 
 priv fn merge_dep(mut nodes: Vec<Node>, mut queue: Vec<str>, spec: bloodaudit.manifest.DepSpec, chain: Vec<str>, from_test: bool) {
-    let .Some(idx) = index_of(nodes, spec.name.clone()) else { return }
+    let .Some(idx) = index_of(nodes, spec.name) else { return }
     if !nodes[idx].via.contains(chain) { nodes[idx].via.push(chain.clone()) }
     if !from_test && nodes[idx].kind is NodeKind.TestOnly { nodes[idx].kind = NodeKind.Transitive }
     if !queue.contains(spec.name.clone()) { queue.push(spec.name.clone()) }
@@ -390,7 +390,7 @@ pub fn describe(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepSpec, pa
         bloodaudit.manifest.DepSource.Workspace => {
             node.local = true
             node.source.kind = "workspace"
-            match find_member_dir(ctx.clone(), spec.name.clone())? {
+            match find_member_dir(ctx, spec.name)? {
                 .Some(dir) => node = local_package(move node, dir, spec)?,
                 .None => node.problems.push("is declared as a workspace member, but no member has that name")
             }
@@ -402,7 +402,7 @@ pub fn describe(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepSpec, pa
             if !bloodaudit.manifest.path_relative(path) {
                 node.problems.push("its path is not a relative path, so its sources were not read")
             } else {
-                node = local_package(move node, std.path.join(parent_dir.clone(), path.clone()), spec)?
+                node = local_package(move node, std.path.join(parent_dir, path), spec)?
             }
         }
         bloodaudit.manifest.DepSource.Blood => {
@@ -425,9 +425,9 @@ pub fn describe(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepSpec, pa
 /// it; without `caps` it has everything, narrowed by the `caps` on the edge.
 pub fn local_package(move node: Node, dir: str, spec: bloodaudit.manifest.DepSpec) -> Node needs { std.sys.Fs } fails { ProjectError } {
     node.src_dir = .Some(dir.clone())
-    let text = read_opt(dir.clone(), "package.blood")?
+    let text = read_opt(dir, "package.blood")?
     let parsed = match text {
-        .Some(t) => try_manifest(dir.clone(), move t),
+        .Some(t) => try_manifest(dir, move t),
         .None => Result<bloodaudit.manifest.PackageManifest, str>.Err("has no package.blood")
     }
     match parsed {
@@ -438,7 +438,7 @@ pub fn local_package(move node: Node, dir: str, spec: bloodaudit.manifest.DepSpe
             match m.caps.clone() {
                 .Some(declared) => {
                     node.granted.unlimited = false
-                    node.granted.caps = if edge_all { declared.clone() } else { bloodaudit.caps.minus(declared.clone(), bloodaudit.caps.minus(declared.clone(), spec.caps.clone())) }
+                    node.granted.caps = if edge_all { declared.clone() } else { bloodaudit.caps.minus(declared, bloodaudit.caps.minus(declared, spec.caps)) }
                 }
                 .None => {
                     node.granted.unlimited = edge_all
@@ -447,7 +447,7 @@ pub fn local_package(move node: Node, dir: str, spec: bloodaudit.manifest.DepSpe
             }
             node.granted.allow_ffi = m.ffi is .Some(_) && spec.allow_ffi
             node.granted.allow_callbacks = spec.allow_callbacks.clone()
-            node.granted.test_caps = bloodaudit.caps.words(m.test_caps.clone())
+            node.granted.test_caps = bloodaudit.caps.words(m.test_caps)
             node.manifest = .Some(m)
         }
     }
@@ -463,7 +463,7 @@ pub fn fetched_package(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepS
             node.problems.push("there is no package.lock, so its contents are not pinned")
             Option<bloodaudit.manifest.LockedDep>.None
         }
-        .Some(lock) => match lock_find(lock, spec.name.clone()) {
+        .Some(lock) => match lock_find(lock, spec.name) {
             .None => {
                 node.granted.unlocked = true
                 node.problems.push("is declared but has no entry in package.lock")
@@ -485,21 +485,21 @@ pub fn fetched_package(ctx: Ctx, move node: Node, spec: bloodaudit.manifest.DepS
             node.granted.allow_ffi = entry.allow_ffi
             node.granted.allow_callbacks = entry.allow_callbacks.clone()
             for g in ctx.grants {
-                if g.via.len() != 0 && g.via[g.via.len() - 1] == spec.name.clone() { node.granted.grant_via = g.via.clone() }
+                if g.via.len() != 0 && g.via[g.via.len() - 1] == spec.name { node.granted.grant_via = g.via.clone() }
             }
             if ctx.base == "" {
                 node.problems.push("the package cache directory is unknown (set HOME or BLOOD_PKG_CACHE), so its sources were not read")
             } else if entry.hash == "" {
                 node.problems.push("its lock entry has no content hash, so its sources were not located")
             } else {
-                let dir = cache_dir(ctx.base.clone(), entry.hash.clone())
-                if !exists(dir.clone()) {
+                let dir = cache_dir(ctx.base, entry.hash)
+                if !exists(dir) {
                     node.problems.push("its sources are not in the package cache; run blood pkg fetch to download them")
                 } else {
                     node.src_dir = .Some(dir.clone())
-                    let text = read_opt(dir.clone(), "package.blood")?
+                    let text = read_opt(dir, "package.blood")?
                     let parsed = match text {
-                        .Some(t) => try_manifest(dir.clone(), move t),
+                        .Some(t) => try_manifest(dir, move t),
                         .None => Result<bloodaudit.manifest.PackageManifest, str>.Err("the cached package has no package.blood")
                     }
                     match parsed {

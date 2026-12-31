@@ -288,7 +288,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
                 depth += 1
                 c.i += 1
             } else if t.text == "}" {
-                if stack.len() != 0 && depth == stack[stack.len() - 1].body_depth { let _ = try stack.pop() }
+                if stack.len() != 0 && depth == stack[stack.len() - 1].body_depth { stack.truncate(stack.len() - 1) }
                 if depth > 0 { depth -= 1 }
                 c.i += 1
             } else if t.text == "@" && at_decl && c.ident_at(1) {
@@ -328,7 +328,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
                     symbols.push(bloodaudit.lex.Tok.string_value(c.toks[k + 1]))
                 }
             }
-            defs.push(Def { kind: DefKind.ExternService, name, ns: ns.clone(), target: "", composite: [], needs: [], attrs: attrs.clone(), symbols, line: t.line, is_pub, calls: [], provides: [] })
+            defs.push(Def { kind: DefKind.ExternService, name, ns: ns.clone(), target: "", composite: [], needs: [], attrs: attrs, symbols, line: t.line, is_pub, calls: [], provides: [] })
             // The body was consumed whole above, so no container or depth is opened
             // here: doing both would leave every later declaration invisible.
             attrs = []
@@ -375,7 +375,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
                 else { c.i += 1 }
             }
             let has_body = c.is_punct("{")
-            defs.push(Def { kind: DefKind.Layer, name, ns: ns.clone(), target, composite, needs, attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+            defs.push(Def { kind: DefKind.Layer, name, ns: ns.clone(), target, composite, needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls: [], provides: [] })
             attrs = []
             is_pub = false
             if has_body {
@@ -437,7 +437,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
             let kind = if stack.len() != 0 && stack[stack.len() - 1].kind == "impl" { DefKind.ImplOp } else { DefKind.Fn }
             // A service operation is declared without a body: `fn get() -> u64`.
             if !c.is_punct("{") {
-                defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls: [], provides: [] })
+                defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls: [], provides: [] })
                 attrs = []
                 is_pub = false
                 continue
@@ -447,7 +447,7 @@ pub fn from_tokens(move toks: Vec<bloodaudit.lex.Tok>) -> FileDecls fails { bloo
             for l in move l_lines { libc.push(l) }
             for l in move u_lines { unsafe_uses.push(l) }
             if kind is DefKind.Fn && (name == "main" || name.ends_with(".main")) { has_main = true }
-            defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs.clone(), symbols: [], line: t.line, is_pub, calls, provides })
+            defs.push(Def { kind, name, ns: ns.clone(), target: "", composite: [], needs, attrs: attrs, symbols: [], line: t.line, is_pub, calls, provides })
             attrs = []
             is_pub = false
             continue

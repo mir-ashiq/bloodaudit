@@ -33,7 +33,7 @@ test "manifest: reads a package with every dependency source kind" {
     let p = parse_package("package.blood", move text)?
     assert p.name == "app" && p.version == "0.1.0" && p.entry == "app.main" && p.toolchain == "0.0.28"
     assert p.deps.len() == 5 && p.test_deps.len() == 1
-    assert p.deps[0].source is DepSource.Blood && p.deps[0].source.is_external()
+    assert p.deps[0].source is DepSource.Blood
     assert bloodaudit.caps.words(p.deps[1].caps) == ["Fs", "Net", "Clock"]
     assert p.deps[1].name == "http"
     match p.deps[2].clone().source {
@@ -43,7 +43,7 @@ test "manifest: reads a package with every dependency source kind" {
         _ => assert false
     }
     assert p.deps[2].allow_callbacks == ["on_done"]
-    assert p.deps[3].source is DepSource.Path && !p.deps[3].source.is_external()
+    assert p.deps[3].source is DepSource.Path
     match p.deps[3].clone().source {
         DepSource.Path { path } => assert path == "near",
         _ => assert false

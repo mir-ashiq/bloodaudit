@@ -59,13 +59,6 @@ pub fn sorted(caps: Vec<Cap>) -> Vec<Cap> {
 /// The words for `caps`, in canonical order.
 pub fn words(caps: Vec<Cap>) -> Vec<str> { [Cap.word(c) for c in caps] }
 
-/// `[.Fs, .Net]` as a manifest list, in canonical order.
-pub fn manifest_list(caps: Vec<Cap>) -> str {
-    let parts: Vec<str> = []
-    for c in sorted(caps) { parts.push(".${Cap.word(c)}") }
-    "[${std.text.join(parts, ", ")}]"
-}
-
 /// Capabilities that, together, let a package read private data and send it away.
 pub const EXFILTRATION_PAIR: (Cap, Cap) = (Cap.Fs, Cap.Net)
 

@@ -50,36 +50,6 @@ pub fn pretty(json: str) -> str {
 
 fn indent(depth: u64) -> str { std.text.repeat("  ", depth) }
 
-/// The inverse of [[pretty]]: drop every newline and indentation and the space after a
-/// colon outside strings. Used by the tests to prove that pretty printing only adds whitespace.
-pub fn compact(json: str) -> str {
-    let parts: Vec<str> = []
-    let in_str = false
-    let esc = false
-    let i: u64 = 0
-    let n = json.len()
-    while i < n {
-        let c = json.byte(i)
-        if in_str {
-            parts.push(json[i..i + 1].clone())
-            if esc { esc = false } else if c == '\\' { esc = true } else if c == '"' { in_str = false }
-            i += 1
-            continue
-        }
-        if c == '"' {
-            in_str = true
-            parts.push("\"")
-        } else if c == '\n' || c == ' ' {
-            // Skip, except the space after a colon inside a string (handled above).
-            ()
-        } else {
-            parts.push(json[i..i + 1].clone())
-        }
-        i += 1
-    }
-    std.text.join(parts, "")
-}
-
 /// `.Fs .Net`, or `(none)`.
 pub fn caps_text(caps: Vec<bloodaudit.caps.Cap>) -> str {
     let parts = [".${w}" for w in bloodaudit.caps.words(caps)]
@@ -108,7 +78,7 @@ pub fn flags(p: bloodaudit.report.PackageOut) -> Vec<str> {
     if p.ffi is .Some(_) || p.granted.allow_ffi { out.push("ffi") }
     if p.implicit.len() != 0 { for i in p.implicit.clone() { out.push(i.clone()) } }
     if p.declared.indirect_caps.len() != 0 { out.push("indirect") }
-    if bloodaudit.caps.can_exfiltrate(bloodaudit.caps.union(p.granted.caps.clone(), p.reaches())) { out.push("fs+net") }
+    if bloodaudit.caps.can_exfiltrate(bloodaudit.caps.union(p.granted.caps, p.reaches())) { out.push("fs+net") }
     if p.over_granted.len() != 0 { out.push("over-granted") }
     if p.has_main { out.push("main") }
     out
@@ -129,14 +99,14 @@ pub fn scan_text(r: bloodaudit.report.Report) -> str {
     // The table.
     let names = ["${p.name} ${p.version}" for p in r.packages.clone()]
     let kinds = [p.kind.clone() for p in r.packages.clone()]
-    let granted = [if p.granted.unlimited { "(unlimited)" } else { caps_text(p.granted.caps.clone()) } for p in r.packages.clone()]
+    let granted = [if p.granted.unlimited { "(unlimited)" } else { caps_text(p.granted.caps) } for p in r.packages.clone()]
     let declared: Vec<str> = [if p.declared.status == "ok" { caps_text(p.reaches()) } else { "${caps_text(p.reaches())} ?" } for p in r.packages.clone()]
-    let flag_lists = [flags(p.clone()) for p in r.packages.clone()]
+    let flag_lists = [flags(p) for p in r.packages.clone()]
     let flag_text = [std.text.join(f, ", ") for f in flag_lists.clone()]
-    let w_name = widest(names.clone(), 18)
-    let w_kind = widest(kinds.clone(), 11)
-    let w_granted = widest(granted.clone(), 8)
-    let w_declared = widest(declared.clone(), 9)
+    let w_name = widest(names, 18)
+    let w_kind = widest(kinds, 11)
+    let w_granted = widest(granted, 8)
+    let w_declared = widest(declared, 9)
     lines.push("${pad("PACKAGE", w_name)}  ${pad("KIND", w_kind)}  ${pad("GRANTED", w_granted)}  ${pad("DECLARED", w_declared)}  FLAGS")
     for i in 0..r.packages.len() {
         lines.push("${pad(names[i].clone(), w_name)}  ${pad(kinds[i].clone(), w_kind)}  ${pad(granted[i].clone(), w_granted)}  ${pad(declared[i].clone(), w_declared)}  ${flag_text[i].clone()}")
@@ -154,7 +124,7 @@ pub fn scan_text(r: bloodaudit.report.Report) -> str {
     lines.push("")
     for pr in r.problems.clone() { lines.push("PROBLEM: ${pr}") }
     if !r.complete {
-        let n = count_unknown(r.packages.clone())
+        let n = count_unknown(r.packages)
         lines.push("INCOMPLETE: ${n} package(s) could not be analyzed completely (marked UNKNOWN); their access is not fully known.")
     }
     if r.problems.len() == 0 && r.complete { lines.push("No dependency declares access beyond its grant.") }
@@ -187,20 +157,20 @@ pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
     out.push("")
     out.push("${p.name} ${p.version}  (${p.kind}, ${if p.local { "local" } else { "from ${p.source.kind}" }})")
     if p.kind != "root" && p.via.len() != 0 {
-        for v in p.via.clone() { out.push("  via        ${chain(v.clone())}") }
+        for v in p.via.clone() { out.push("  via        ${chain(v)}") }
     }
     if p.granted.unlimited {
         out.push("  granted    (unlimited): a local package without caps, trusted like your own code")
     } else {
-        let how = if p.granted.grant_via.len() != 0 { " (${std.text.join(p.granted.grant_via.clone(), ", ")})" } else { "" }
-        out.push("  granted    ${caps_text(p.granted.caps.clone())}${how}")
-        if p.over_granted.len() != 0 { out.push("  unused     ${caps_text(p.over_granted.clone())} granted but not used by its code; removing them from package.blood shrinks what it could do") }
+        let how = if p.granted.grant_via.len() != 0 { " (${std.text.join(p.granted.grant_via, ", ")})" } else { "" }
+        out.push("  granted    ${caps_text(p.granted.caps)}${how}")
+        if p.over_granted.len() != 0 { out.push("  unused     ${caps_text(p.over_granted)} granted but not used by its code; removing them from package.blood shrinks what it could do") }
     }
     for i in p.declared.indirect.clone() {
         out.push("  indirect   .${bloodaudit.caps.Cap.word(i.cap)} through ${i.service}, whose layer ${i.layer} (${i.package}) needs it")
     }
     for d in p.declared.demands.clone() {
-        let layers = ["${l.layer} (${l.package}) needs ${if l.caps.len() == 0 { "nothing" } else { caps_text(l.caps.clone()) }}" for l in d.layers.clone()]
+        let layers = ["${l.layer} (${l.package}) needs ${if l.caps.len() == 0 { "nothing" } else { caps_text(l.caps) }}" for l in d.layers.clone()]
         if d.layers.len() == 0 { out.push("  demands    ${d.service}: provided by its caller; no layer in the project implements it") }
         else { out.push("  demands    ${d.service}: provided by its caller; layers ${std.text.join(layers, "; ")}") }
     }
@@ -219,10 +189,10 @@ pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
     }
     for cb in p.granted.allow_callbacks.clone() { out.push("  callbacks  may register native callbacks: ${cb}") }
     for i in p.implicit.clone() { out.push("  implicit   ${i}: reads the clock with std.perf.now_ns, which needs no capability") }
-    if p.declared.in_tests.len() != 0 { out.push("  in tests   ${caps_text(p.declared.in_tests.clone())} named only in *_tests.blood files, which run under blood test") }
-    if p.granted.test_caps.len() != 0 && p.local { out.push("  test caps  ${words_dotted(p.granted.test_caps.clone())} granted to test code by the manifest") }
+    if p.declared.in_tests.len() != 0 { out.push("  in tests   ${caps_text(p.declared.in_tests)} named only in *_tests.blood files, which run under blood test") }
+    if p.granted.test_caps.len() != 0 && p.local { out.push("  test caps  ${words_dotted(p.granted.test_caps)} granted to test code by the manifest") }
     for n in p.notes.clone() { out.push("  note       ${n}") }
-    if p.beyond_grant.len() != 0 { out.push("  BEYOND     declares ${caps_text(p.beyond_grant.clone())} beyond its grant; the compiler refuses such a package") }
+    if p.beyond_grant.len() != 0 { out.push("  BEYOND     declares ${caps_text(p.beyond_grant)} beyond its grant; the compiler refuses such a package") }
     for u in p.declared.unknown.clone() { out.push("  UNKNOWN    ${u}") }
     out
 }
@@ -233,21 +203,21 @@ fn cap_label(capability: str) -> str { if capability == "ffi" || capability == "
 /// The text of `bloodaudit why`.
 pub fn why_text(w: bloodaudit.why.WhyOut) -> str {
     let lines: Vec<str> = []
-    lines.push("why: ${w.package} and ${cap_label(w.capability.clone())}")
+    lines.push("why: ${w.package} and ${cap_label(w.capability)}")
     lines.push("")
     if w.evidence.len() == 0 && !w.found {
-        lines.push("NOT FOUND: nothing in ${w.package} reaches ${cap_label(w.capability.clone())}, and its grant does not include it.")
+        lines.push("NOT FOUND: nothing in ${w.package} reaches ${cap_label(w.capability)}, and its grant does not include it.")
     } else {
         for e in w.evidence.clone() {
             let where = if e.file == "" { "" } else { "  ${e.file}:${e.line}" }
             lines.push("FOUND [${e.kind}]  ${if e.definition == "" { "(no single definition)" } else { e.definition }}${where}")
             for n in e.needs.clone() { lines.push("    needs    ${n}") }
-            if e.path.len() != 0 { lines.push("    chain    ${std.text.join(e.path.clone(), " -> ")}") }
+            if e.path.len() != 0 { lines.push("    chain    ${std.text.join(e.path, " -> ")}") }
             if e.callers.len() == 0 && e.kind != "granted" && e.kind != "implicit" { lines.push("    callers  none found from a public function; it may be reached another way") }
-            for c in e.callers.clone() { lines.push("    callers  ${std.text.join(c.clone(), " -> ")}") }
+            for c in e.callers.clone() { lines.push("    callers  ${std.text.join(c, " -> ")}") }
             lines.push("")
         }
-        if w.evidence.len() == 0 { lines.push("FOUND: ${w.package} is a local package without caps, so it has every capability, including ${cap_label(w.capability.clone())}.") }
+        if w.evidence.len() == 0 { lines.push("FOUND: ${w.package} is a local package without caps, so it has every capability, including ${cap_label(w.capability)}.") }
     }
     if w.unknown.len() != 0 {
         lines.push("INCOMPLETE: the analysis of ${w.package} is not complete, so there may be more:")
@@ -257,9 +227,9 @@ pub fn why_text(w: bloodaudit.why.WhyOut) -> str {
 }
 
 fn change_text(c: bloodaudit.diff.Change, cur: bloodaudit.report.Report) -> str {
-    let caps = caps_text(c.caps.clone())
+    let caps = caps_text(c.caps)
     if c.kind == "package_added" {
-        let granted = match cur.find(c.package.clone()) { .Some(p) => if p.granted.unlimited { " (unlimited)".clone() } else { " ${caps_text(p.granted.caps.clone())}" }, .None => " (not in the report)" }
+        let granted = match cur.find(c.package) { .Some(p) => if p.granted.unlimited { " (unlimited)" } else { " ${caps_text(p.granted.caps)}" }, .None => " (not in the report)" }
         return "new package ${c.to}; its code reaches ${caps}; granted${granted}"
     }
     match c.kind {
@@ -288,18 +258,18 @@ pub fn diff_text(d: bloodaudit.diff.DiffOut, baseline_file: str, cur: bloodaudit
     let added: Vec<bloodaudit.diff.Change> = []
     let other: Vec<bloodaudit.diff.Change> = []
     for c in d.changes.clone() {
-        if bloodaudit.diff.adds_access(c.kind.clone()) { added.push(c.clone()) } else { other.push(c.clone()) }
+        if bloodaudit.diff.adds_access(c.kind) { added.push(c.clone()) } else { other.push(c.clone()) }
     }
     if added.len() == 0 { lines.push("NEW ACCESS: none") }
     else {
         lines.push("NEW ACCESS")
-        for c in added.clone() { lines.push("  + ${c.package}: ${change_text(c.clone(), cur.clone())}") }
+        for c in added.clone() { lines.push("  + ${c.package}: ${change_text(c, cur)}") }
     }
     lines.push("")
     if other.len() == 0 { lines.push("OTHER CHANGES: none") }
     else {
         lines.push("OTHER CHANGES")
-        for c in other.clone() { lines.push("  ~ ${c.package}: ${change_text(c.clone(), cur.clone())}") }
+        for c in other.clone() { lines.push("  ~ ${c.package}: ${change_text(c, cur)}") }
     }
     for i in d.incomplete.clone() { lines.push("INCOMPLETE: ${i}") }
     lines.push("")
@@ -315,13 +285,13 @@ pub fn check_text(c: bloodaudit.policy.CheckResult, policy_file: str, root: bloo
     if c.violations.len() == 0 { lines.push("VIOLATIONS: none") }
     else {
         lines.push("VIOLATIONS")
-        for v in c.violations.clone() { lines.push("  FAIL  ${pad(v.package.clone(), 20)} ${v.rule}: ${v.message}") }
+        for v in c.violations.clone() { lines.push("  FAIL  ${pad(v.package, 20)} ${v.rule}: ${v.message}") }
     }
     lines.push("")
     if c.incomplete.len() == 0 { lines.push("NOT FULLY ANALYZED: none") }
     else {
         lines.push("NOT FULLY ANALYZED")
-        for i in c.incomplete.clone() { lines.push("  ?     ${pad(i.package.clone(), 20)} ${std.text.join(i.reasons.clone(), "; ")}") }
+        for i in c.incomplete.clone() { lines.push("  ?     ${pad(i.package, 20)} ${std.text.join(i.reasons, "; ")}") }
     }
     lines.push("")
     lines.push("verdict: ${c.verdict} (${c.violations.len()} violation(s), ${c.incomplete.len()} package(s) not fully analyzed)")

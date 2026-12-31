@@ -33,15 +33,15 @@ pub fn adds_access(kind: str) -> bool {
 fn compare_pkg(base: bloodaudit.report.PackageOut, cur: bloodaudit.report.PackageOut) -> Vec<Change> {
     let out: Vec<Change> = []
     if base.version != cur.version { out.push(Change { package: cur.name.clone(), kind: "version_changed", caps: [], from: base.version.clone(), to: cur.version.clone() }) }
-    for c in bloodaudit.caps.minus(cur.granted.caps.clone(), base.granted.caps.clone()) { out.push(Change { package: cur.name.clone(), kind: "granted_caps_added", caps: [c], from: "", to: "" }) }
-    for c in bloodaudit.caps.minus(base.granted.caps.clone(), cur.granted.caps.clone()) { out.push(Change { package: cur.name.clone(), kind: "granted_caps_removed", caps: [c], from: "", to: "" }) }
+    for c in bloodaudit.caps.minus(cur.granted.caps, base.granted.caps) { out.push(Change { package: cur.name.clone(), kind: "granted_caps_added", caps: [c], from: "", to: "" }) }
+    for c in bloodaudit.caps.minus(base.granted.caps, cur.granted.caps) { out.push(Change { package: cur.name.clone(), kind: "granted_caps_removed", caps: [c], from: "", to: "" }) }
     if !base.granted.allow_ffi && cur.granted.allow_ffi { out.push(Change { package: cur.name.clone(), kind: "allow_ffi_enabled", caps: [bloodaudit.caps.Cap.Ffi], from: "false", to: "true" }) }
     for cb in cur.granted.allow_callbacks {
         if !base.granted.allow_callbacks.contains(cb.clone()) { out.push(Change { package: cur.name.clone(), kind: "callbacks_added", caps: [bloodaudit.caps.Cap.Ffi], from: "", to: cb.clone() }) }
     }
-    for c in bloodaudit.caps.minus(cur.declared.caps.clone(), base.declared.caps.clone()) { out.push(Change { package: cur.name.clone(), kind: "declared_caps_added", caps: [c], from: "", to: "" }) }
-    for c in bloodaudit.caps.minus(base.declared.caps.clone(), cur.declared.caps.clone()) { out.push(Change { package: cur.name.clone(), kind: "declared_caps_removed", caps: [c], from: "", to: "" }) }
-    for c in bloodaudit.caps.minus(cur.declared.indirect_caps.clone(), base.declared.indirect_caps.clone()) { out.push(Change { package: cur.name.clone(), kind: "indirect_caps_added", caps: [c], from: "", to: "" }) }
+    for c in bloodaudit.caps.minus(cur.declared.caps, base.declared.caps) { out.push(Change { package: cur.name.clone(), kind: "declared_caps_added", caps: [c], from: "", to: "" }) }
+    for c in bloodaudit.caps.minus(base.declared.caps, cur.declared.caps) { out.push(Change { package: cur.name.clone(), kind: "declared_caps_removed", caps: [c], from: "", to: "" }) }
+    for c in bloodaudit.caps.minus(cur.declared.indirect_caps, base.declared.indirect_caps) { out.push(Change { package: cur.name.clone(), kind: "indirect_caps_added", caps: [c], from: "", to: "" }) }
     for i in cur.implicit {
         if !base.implicit.contains(i.clone()) { out.push(Change { package: cur.name.clone(), kind: "implicit_added", caps: [], from: "", to: i.clone() }) }
     }
@@ -57,21 +57,21 @@ pub fn compare(base: bloodaudit.report.Report, cur: bloodaudit.report.Report) ->
     let incomplete: Vec<str> = []
     for p in cur.packages.clone() {
         if p.kind == "root" || p.kind == "member" { continue }
-        if p.declared.status != "ok" { incomplete.push("${p.name}: ${std.text.join(p.declared.unknown.clone(), "; ")}") }
-        match find(base.clone(), p.name.clone()) {
+        if p.declared.status != "ok" { incomplete.push("${p.name}: ${std.text.join(p.declared.unknown, "; ")}") }
+        match find(base, p.name) {
             .None => changes.push(Change { package: p.name.clone(), kind: "package_added", caps: p.reaches(), from: "", to: p.version.clone() }),
             .Some(b) => {
-                for c in compare_pkg(b, p.clone()) { changes.push(c.clone()) }
+                for c in compare_pkg(b, p) { changes.push(c.clone()) }
             }
         }
     }
     for b in base.packages.clone() {
         if b.kind == "root" || b.kind == "member" { continue }
-        if b.declared.status != "ok" { incomplete.push("baseline ${b.name}: ${std.text.join(b.declared.unknown.clone(), "; ")}") }
-        if find(cur.clone(), b.name.clone()) is .None { changes.push(Change { package: b.name.clone(), kind: "package_removed", caps: [], from: b.version.clone(), to: "" }) }
+        if b.declared.status != "ok" { incomplete.push("baseline ${b.name}: ${std.text.join(b.declared.unknown, "; ")}") }
+        if find(cur, b.name) is .None { changes.push(Change { package: b.name.clone(), kind: "package_removed", caps: [], from: b.version.clone(), to: "" }) }
     }
     let any_access = false
-    for c in changes.clone() { if adds_access(c.kind.clone()) { any_access = true } }
+    for c in changes.clone() { if adds_access(c.kind) { any_access = true } }
     let verdict = if incomplete.len() != 0 { "incomplete" } else if any_access { "new_access" } else { "clean" }
     DiffOut { schema: 1, verdict, changes: sort_changes(changes), incomplete: bloodaudit.scan.sort_strings(incomplete) }
 }
@@ -84,7 +84,7 @@ fn find(report: bloodaudit.report.Report, name: str) -> Option<bloodaudit.report
 }
 
 fn sort_changes(move changes: Vec<Change>) -> Vec<Change> {
-    let keys = ["${c.package}\u{1}${c.kind}\u{1}${std.text.join(bloodaudit.caps.words(c.caps.clone()), ",")}" for c in changes.clone()]
+    let keys = ["${c.package}\u{1}${c.kind}\u{1}${std.text.join(bloodaudit.caps.words(c.caps), ",")}" for c in changes.clone()]
     let out: Vec<Change> = []
     let used: Vec<bool> = [false for _ in keys]
     for _ in keys {
