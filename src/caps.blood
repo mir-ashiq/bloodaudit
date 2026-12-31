@@ -5,7 +5,7 @@
 namespace bloodaudit.caps
 
 /// A host capability. The declaration order is the canonical report order.
-@derive(Eq, Copy)
+@derive(Eq, Copy, std.Json)
 pub enum Cap {
     Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler, Ffi
 }

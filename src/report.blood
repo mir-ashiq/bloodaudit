@@ -1,0 +1,263 @@
+/// The report: what every package in a project can access, in a form that can be
+/// rendered for a person, encoded as JSON, saved as a baseline and read back. Lists are
+/// sorted and no absolute path, time or environment value appears, so the same project
+/// always produces the same bytes.
+namespace bloodaudit.report
+
+pub const SCHEMA: u64 = 1
+pub const TOOL: str = "bloodaudit 0.1.0"
+
+@derive(std.Json)
+pub struct SourceOut { pub kind: str, pub url: str, pub rev: str, pub git_ref: str, pub hash: str, pub path: str }
+
+@derive(std.Json)
+pub struct GrantedOut {
+    pub unlimited: bool,
+    pub caps: Vec<bloodaudit.caps.Cap>,
+    pub allow_ffi: bool,
+    pub allow_callbacks: Vec<str>,
+    pub test_caps: Vec<str>,
+    pub unlocked: bool,
+    pub grant_via: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct IndirectOut { pub cap: bloodaudit.caps.Cap, pub service: str, pub layer: str, pub package: str, pub def: str }
+
+@derive(std.Json)
+pub struct LayerOut { pub layer: str, pub package: str, pub caps: Vec<bloodaudit.caps.Cap> }
+
+@derive(std.Json)
+pub struct DemandOut { pub service: str, pub layers: Vec<LayerOut> }
+
+@derive(std.Json)
+pub struct DeclaredOut {
+    /// `ok`, or `unknown` when the sources could not be read or a name resolved to nothing.
+    pub status: str,
+    /// Capabilities the package's own code names, including through its own layers.
+    pub caps: Vec<bloodaudit.caps.Cap>,
+    /// Capabilities reached only through a service the package asks its caller for.
+    pub indirect: Vec<IndirectOut>,
+    pub indirect_caps: Vec<bloodaudit.caps.Cap>,
+    pub demands: Vec<DemandOut>,
+    /// Capabilities named only in test files, which run under `blood test` locally.
+    pub in_tests: Vec<bloodaudit.caps.Cap>,
+    pub unknown: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct FfiOut {
+    pub symbols: Vec<str>,
+    pub c_sources: Vec<str>,
+    pub libs: Vec<str>,
+    pub archive_urls: Vec<str>,
+    pub extern_services: Vec<str>,
+    pub uses_libc: bool,
+    pub uses_unsafe: bool,
+}
+
+@derive(std.Json)
+pub struct PackageOut {
+    pub name: str,
+    pub version: str,
+    /// `root`, `member`, `direct`, `transitive` or `test_only`.
+    pub kind: str,
+    pub local: bool,
+    pub source: SourceOut,
+    pub via: Vec<Vec<str>>,
+    pub granted: GrantedOut,
+    pub declared: DeclaredOut,
+    /// Present only when the package declares or uses native code.
+    pub ffi: Option<FfiOut>,
+    /// Host access that needs no capability: `timer`.
+    pub implicit: Vec<str>,
+    pub has_main: bool,
+    pub beyond_grant: Vec<bloodaudit.caps.Cap>,
+    pub over_granted: Vec<bloodaudit.caps.Cap>,
+    pub notes: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct RootOut { pub name: str, pub version: str }
+
+@derive(std.Json)
+pub struct Report {
+    pub schema: u64,
+    pub tool: str,
+    pub root: RootOut,
+    /// The `toolchain:` pin in the manifest or workspace, `""` when none.
+    pub toolchain_pin: str,
+    /// False when any package is `unknown`: the report must not be read as complete.
+    pub complete: bool,
+    pub problems: Vec<str>,
+    pub packages: Vec<PackageOut>,
+}
+
+pub fn kind_word(k: bloodaudit.graph.NodeKind) -> str {
+    match k {
+        bloodaudit.graph.NodeKind.Root => "root", bloodaudit.graph.NodeKind.Member => "member", bloodaudit.graph.NodeKind.Direct => "direct", bloodaudit.graph.NodeKind.Transitive => "transitive", bloodaudit.graph.NodeKind.TestOnly => "test_only"
+    }
+}
+
+/// Read every package's sources. Shared by `scan`/`diff`/`check` (through [[build]]) and by
+/// `why`, which needs the declarations and the service graph, not just the report.
+pub fn collect(p: bloodaudit.graph.Project) -> Vec<bloodaudit.scan.Facts> needs { std.sys.Fs } {
+    let facts: Vec<bloodaudit.scan.Facts> = []
+    for n in p.nodes {
+        let dir = n.src_dir.clone()
+        let src = match n.manifest.clone() {
+            .Some(m) => m.src.clone(),
+            .None => "."
+        }
+        match dir {
+            .Some(d) => facts.push(bloodaudit.scan.read_sources(n.name.clone(), d, src)),
+            .None => facts.push(bloodaudit.scan.Facts { name: n.name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 })
+        }
+    }
+    facts
+}
+
+/// Turn a project and its facts into a report: resolve each package's `needs` rows against
+/// the whole closure and compare declared with granted. Pure, so the same facts give the
+/// same report.
+pub fn build(p: bloodaudit.graph.Project, facts: Vec<bloodaudit.scan.Facts>) -> Report {
+    let w = bloodaudit.scan.build_world(facts.clone())
+    let packages: Vec<PackageOut> = []
+    for n in p.nodes {
+        let f = facts_of(facts.clone(), n.name.clone())
+        let r = bloodaudit.scan.resolve_package(w, f.clone())
+        packages.push(package_out(n, r, f))
+    }
+    let problems: Vec<str> = []
+    for pk in packages.clone() {
+        for b in pk.beyond_grant { problems.push("${pk.name}: declares ${bloodaudit.caps.Cap.word(b)} beyond its grant; the compiler refuses such a package") }
+    }
+    let complete = true
+    for pk in packages.clone() {
+        if pk.declared.status != "ok" { complete = false }
+    }
+    Report {
+        schema: SCHEMA, tool: TOOL,
+        root: RootOut { name: p.manifest.name.clone(), version: p.manifest.version.clone() },
+        toolchain_pin: p.toolchain.clone(), complete, problems: bloodaudit.scan.sort_strings(problems), packages
+    }
+}
+
+priv fn facts_of(facts: Vec<bloodaudit.scan.Facts>, name: str) -> bloodaudit.scan.Facts {
+    for f in facts {
+        if f.name == name { return f.clone() }
+    }
+    bloodaudit.scan.Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: ["internal: facts missing"], files: 0 }
+}
+
+priv fn package_out(n: bloodaudit.graph.Node, move r: bloodaudit.scan.Resolved, f: bloodaudit.scan.Facts) -> PackageOut {
+    let unknown: Vec<str> = []
+    for x in n.problems { unknown.push(x.clone()) }
+    for x in f.unknown { unknown.push(x.clone()) }
+    for x in r.unknown { unknown.push(x.clone()) }
+    let status = if unknown.len() == 0 { "ok" } else { "unknown" }
+    let all = r.all_caps()
+    let ffi = ffi_out(n.manifest.clone(), r.clone())
+    let beyond: Vec<bloodaudit.caps.Cap> = []
+    let over: Vec<bloodaudit.caps.Cap> = []
+    if !n.granted.unlimited {
+        beyond = bloodaudit.caps.minus(all.clone(), n.granted.caps.clone())
+        if ffi is .None { over = bloodaudit.caps.minus(n.granted.caps.clone(), all.clone()) }
+    }
+    let notes: Vec<str> = []
+    if n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Direct || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.Transitive || n.granted.unlimited && n.kind is bloodaudit.graph.NodeKind.TestOnly {
+        notes.push("unlimited: a local package without caps, trusted like your own code")
+    }
+    if n.granted.unlocked { notes.push("not locked: its contents are not pinned") }
+    if bloodaudit.caps.can_exfiltrate(n.granted.caps.clone()) || bloodaudit.caps.can_exfiltrate(all.clone()) { notes.push("fs_and_net: it can read files and reach the network") }
+    if f.has_main { notes.push("has a main: it is also a program that can be run") }
+    let implicit: Vec<str> = []
+    if f.timer_lines.len() != 0 { implicit.push("timer") }
+    PackageOut {
+        name: n.name.clone(), version: n.version.clone(), kind: kind_word(n.kind), local: n.local,
+        source: SourceOut { kind: n.source.kind.clone(), url: n.source.url.clone(), rev: n.source.rev.clone(), git_ref: n.source.git_ref.clone(), hash: n.source.hash.clone(), path: n.source.path.clone() },
+        via: n.via.clone(),
+        granted: GrantedOut { unlimited: n.granted.unlimited, caps: n.granted.caps.clone(), allow_ffi: n.granted.allow_ffi, allow_callbacks: n.granted.allow_callbacks.clone(), test_caps: n.granted.test_caps.clone(), unlocked: n.granted.unlocked, grant_via: n.granted.grant_via.clone() },
+        declared: DeclaredOut { status, caps: r.direct.clone(), indirect: indirect_out(r.indirect.clone()), indirect_caps: r.indirect_caps(), demands: demand_out(move r.demands), in_tests: test_caps_of(f), unknown: bloodaudit.scan.sort_strings(unknown) },
+        ffi,
+        implicit,
+        has_main: f.has_main,
+        beyond_grant: beyond,
+        over_granted: over,
+        notes: bloodaudit.scan.sort_strings(notes),
+    }
+}
+
+/// Capabilities named in the test files of a local package. Only standard host services
+/// are read here; test code is reported for context, not audited as access.
+priv fn test_caps_of(f: bloodaudit.scan.Facts) -> Vec<bloodaudit.caps.Cap> {
+    let out: Vec<bloodaudit.caps.Cap> = []
+    for s in f.defs {
+        if !s.in_test_file { continue }
+        for raw in s.def.needs {
+            match bloodaudit.caps.std_service_cap(raw) {
+                .Some(c) => if !out.contains(c) { out.push(c) },
+                .None => ()
+            }
+            if raw == "std.os.Libc" || raw == "std.Unsafe" { if !out.contains(bloodaudit.caps.Cap.Ffi) { out.push(bloodaudit.caps.Cap.Ffi) } }
+        }
+    }
+    bloodaudit.caps.sorted(out)
+}
+
+priv fn indirect_out(items: Vec<bloodaudit.scan.Indirect>) -> Vec<IndirectOut> {
+    let out: Vec<IndirectOut> = []
+    for i in items {
+        out.push(IndirectOut { cap: i.cap, service: i.service.clone(), layer: i.layer.clone(), package: i.package.clone(), def: i.def.clone() })
+    }
+    out
+}
+
+priv fn demand_out(move demands: Vec<bloodaudit.scan.Demand>) -> Vec<DemandOut> {
+    let out: Vec<DemandOut> = []
+    for d in move demands {
+        let layers: Vec<LayerOut> = []
+        for l in d.layers { layers.push(LayerOut { layer: l.layer.clone(), package: l.package.clone(), caps: l.caps.clone() }) }
+        out.push(DemandOut { service: d.service.clone(), layers })
+    }
+    out
+}
+
+priv fn ffi_out(m: Option<bloodaudit.manifest.PackageManifest>, move r: bloodaudit.scan.Resolved) -> Option<FfiOut> {
+    let o = FfiOut { symbols: [], c_sources: [], libs: [], archive_urls: [], extern_services: [], uses_libc: r.uses_libc, uses_unsafe: r.uses_unsafe }
+    match m {
+        .Some(pm) => match pm.ffi {
+            .Some(f) => {
+                o.symbols = bloodaudit.scan.sort_strings(f.symbols)
+                o.c_sources = bloodaudit.scan.sort_strings(f.c_sources)
+                o.libs = bloodaudit.scan.sort_strings(f.libs)
+                for a in f.archives { o.archive_urls.push(a.url.clone()) }
+                o.archive_urls = bloodaudit.scan.sort_strings(o.archive_urls)
+            }
+            .None => ()
+        },
+        .None => ()
+    }
+    for e in move r.extern_services { if !o.extern_services.contains(e.clone()) { o.extern_services.push(e) } }
+    if o.symbols.len() == 0 && o.c_sources.len() == 0 && o.libs.len() == 0 && o.archive_urls.len() == 0 && o.extern_services.len() == 0 && !o.uses_libc && !o.uses_unsafe { .None }
+    else { .Some(o) }
+}
+
+/// Every package that is a dependency, in report order.
+pub fn Report.deps(report: Report) -> Vec<PackageOut> {
+    [p.clone() for p in report.packages if !(p.kind == "root")]
+}
+
+/// Find a package in the report.
+pub fn Report.find(report: Report, name: str) -> Option<PackageOut> {
+    for p in report.packages {
+        if p.name == name { return .Some(p.clone()) }
+    }
+    .None
+}
+
+/// Whether the package may reach `cap`: granted, or unlimited.
+pub fn PackageOut.granted_has(p: PackageOut, c: bloodaudit.caps.Cap) -> bool { p.granted.unlimited || p.granted.caps.contains(c) }
+
+/// Capabilities a package's own code reaches, directly or through services it asks for.
+pub fn PackageOut.reaches(p: PackageOut) -> Vec<bloodaudit.caps.Cap> { bloodaudit.caps.union(p.declared.caps.clone(), p.declared.indirect_caps.clone()) }

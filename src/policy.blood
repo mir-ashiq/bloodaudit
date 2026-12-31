@@ -1,0 +1,131 @@
+/// The policy file, `Audit { .. }`, a data expression like a manifest. Every field is
+/// optional; the defaults grant nothing. A field this reader does not know is an
+/// error, because a misspelled field must never weaken a policy: `std.json` would
+/// silently ignore it, which is why the policy is not JSON.
+namespace bloodaudit.policy
+
+/// The rule for one named package, used instead of the policy's defaults.
+pub struct DepRule { pub name: str, pub caps: Vec<bloodaudit.caps.Cap>, pub allow_ffi: bool, pub unlimited: bool }
+
+pub struct bloodaudit.policy.Policy {
+    /// Capabilities any dependency may hold when no rule names it. Default: none.
+    pub max_caps: Vec<bloodaudit.caps.Cap>,
+    pub allow_ffi: bool,
+    pub allow_timer: bool,
+    pub allow_unlimited: bool,
+    pub fail_on_unknown: bool,
+    pub include_tests: bool,
+    pub deps: Vec<DepRule>,
+}
+
+/// The allowance that applies to a package.
+pub struct bloodaudit.policy.Allowance { pub caps: Vec<bloodaudit.caps.Cap>, pub allow_ffi: bool, pub unlimited: bool, pub by_rule: bool }
+
+/// Read `Audit { .. }` text. Unknown fields are refused.
+pub fn parse_policy(move text: str) -> bloodaudit.policy.Policy fails { bloodaudit.manifest.ManifestError } {
+    let file = "the policy file"
+    let d = try { bloodaudit.data.parse(text)? } catch { e => fail err(file, e) }
+    let fields = try { bloodaudit.data.Data.tag(d, "Audit", ["max_caps", "allow_ffi", "allow_timer", "allow_unlimited", "fail_on_unknown", "include_tests", "deps"])? } catch { e => fail err(file, e) }
+    let deps: Vec<DepRule> = []
+    let dep_items = try { bloodaudit.data.DataField.list(fields.clone(), "deps")? } catch { e => fail err(file, e) }
+    for v in move dep_items {
+        let rf = try { bloodaudit.data.Data.tag(v, "Dep", ["name", "caps", "allow_ffi", "unlimited"])? } catch { e => fail err(file, e) }
+        let name = try { bloodaudit.data.DataField.text(rf.clone(), "name")? } catch { e => fail err(file, e) }
+        if !bloodaudit.manifest.name_ok(name.clone()) { bad(file, "rule names '${name}', which is not a valid package name")? }
+        for r in deps.clone() {
+            if r.name == name { bad(file, "two rules name '${name}'")? }
+        }
+        deps.push(DepRule { name, caps: caps_of(file, rf.clone(), "caps")?, allow_ffi: try { bloodaudit.data.DataField.flag(rf.clone(), "allow_ffi")? } catch { e => fail err(file, e) }, unlimited: try { bloodaudit.data.DataField.flag(rf, "unlimited")? } catch { e => fail err(file, e) } })
+    }
+    bloodaudit.policy.Policy {
+        max_caps: caps_of(file, fields.clone(), "max_caps")?,
+        allow_ffi: try { bloodaudit.data.DataField.flag(fields.clone(), "allow_ffi")? } catch { e => fail err(file, e) },
+        allow_timer: try { bloodaudit.data.DataField.flag(fields.clone(), "allow_timer")? } catch { e => fail err(file, e) },
+        allow_unlimited: try { bloodaudit.data.DataField.flag(fields.clone(), "allow_unlimited")? } catch { e => fail err(file, e) },
+        fail_on_unknown: match bloodaudit.data.DataField.find(fields.clone(), "fail_on_unknown") {
+            .None => true,
+            .Some(_) => try { bloodaudit.data.DataField.flag(fields.clone(), "fail_on_unknown")? } catch { e => fail err(file, e) }
+        },
+        include_tests: try { bloodaudit.data.DataField.flag(fields.clone(), "include_tests")? } catch { e => fail err(file, e) },
+        deps,
+    }
+}
+
+/// The allowance for a package: its own rule when one names it, else the defaults.
+pub fn bloodaudit.policy.Policy.allowance(p: bloodaudit.policy.Policy, name: str) -> bloodaudit.policy.Allowance {
+    for r in p.deps {
+        if r.name == name { return bloodaudit.policy.Allowance { caps: r.caps.clone(), allow_ffi: r.allow_ffi, unlimited: r.unlimited, by_rule: true } }
+    }
+    bloodaudit.policy.Allowance { caps: p.max_caps.clone(), allow_ffi: p.allow_ffi, unlimited: p.allow_unlimited, by_rule: false }
+}
+
+priv fn err(file: str, e: bloodaudit.data.DataError) -> bloodaudit.manifest.ManifestError {
+    bloodaudit.manifest.ManifestError { file: file.clone(), line: e.line, what: e.what.clone() }
+}
+
+priv fn bad(file: str, what: str) -> () fails { bloodaudit.manifest.ManifestError } {
+    fail bloodaudit.manifest.ManifestError { file: file.clone(), line: 0, what: what.clone() }
+}
+
+priv fn caps_of(file: str, fields: Vec<bloodaudit.data.DataField>, name: str) -> Vec<bloodaudit.caps.Cap> fails { bloodaudit.manifest.ManifestError } {
+    let out: Vec<bloodaudit.caps.Cap> = []
+    let items = try { bloodaudit.data.DataField.list(fields, name)? } catch { e => fail err(file, e) }
+    for v in move items {
+        match v {
+            bloodaudit.data.Data.Word { value } => {
+                match bloodaudit.caps.parse(value) {
+                    .Some(c) => {
+                        if !out.contains(c) { out.push(c) }
+                    }
+                    .None => bad(file, "'${name}' names an unknown capability '.${value}'")?
+                }
+            }
+            _ => bad(file, "'${name}' must be a list of capability words such as .Fs")?
+        }
+    }
+    bloodaudit.caps.sorted(out)
+}
+
+/// One violation of the policy.
+@derive(std.Json)
+pub struct bloodaudit.policy.Violation { pub package: str, pub rule: str, pub caps: Vec<bloodaudit.caps.Cap>, pub message: str }
+
+/// One package that could not be fully analyzed.
+@derive(std.Json)
+pub struct Incomplete { pub package: str, pub reasons: Vec<str> }
+
+@derive(std.Json)
+pub struct bloodaudit.policy.CheckResult { pub schema: u64, pub verdict: str, pub violations: Vec<bloodaudit.policy.Violation>, pub incomplete: Vec<Incomplete> }
+
+/// Judge every dependency in `report` against `policy`. The audited package and
+/// workspace members are the user's own code and are not judged.
+pub fn check(policy: bloodaudit.policy.Policy, report: bloodaudit.report.Report) -> bloodaudit.policy.CheckResult {
+    let violations: Vec<bloodaudit.policy.Violation> = []
+    let incomplete: Vec<Incomplete> = []
+    for p in report.packages {
+        if p.kind == "root" || p.kind == "member" { continue }
+        if p.kind == "test_only" && !policy.include_tests { continue }
+        let a = policy.allowance(p.name.clone())
+        if p.declared.status != "ok" { incomplete.push(Incomplete { package: p.name.clone(), reasons: p.declared.unknown.clone() }) }
+        if p.granted.unlocked { incomplete.push(Incomplete { package: p.name.clone(), reasons: ["is not pinned by package.lock"] }) }
+        let reaches = p.reaches()
+        let over = bloodaudit.caps.minus(bloodaudit.caps.union(p.granted.caps.clone(), reaches.clone()), a.caps.clone())
+        if over.len() != 0 {
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "cap_not_allowed", caps: over.clone(), message: "${p.name} may use ${bloodaudit.caps.words(a.caps.clone())} but is granted or uses ${bloodaudit.caps.words(over.clone())}" })
+        }
+        if p.granted.unlimited && !a.unlimited {
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "unlimited_not_allowed", caps: [], message: "${p.name} is a local package without caps, so it has every capability" })
+        }
+        if (p.ffi is .Some(_) || p.granted.allow_ffi) && !a.allow_ffi {
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "ffi_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} can run native code" })
+        }
+        if p.granted.allow_callbacks.len() != 0 && !a.allow_ffi {
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "callbacks_not_allowed", caps: [bloodaudit.caps.Cap.Ffi], message: "${p.name} may register native callbacks: ${std.text.join(p.granted.allow_callbacks.clone(), ", ")}" })
+        }
+        if p.implicit.contains("timer") && !policy.allow_timer {
+            violations.push(bloodaudit.policy.Violation { package: p.name.clone(), rule: "timer_not_allowed", caps: [], message: "${p.name} reads the clock through std.perf.now_ns, which needs no capability" })
+        }
+    }
+    let verdict = if incomplete.len() != 0 && policy.fail_on_unknown { "incomplete" } else if violations.len() != 0 { "fail" } else { "pass" }
+    bloodaudit.policy.CheckResult { schema: 1, verdict, violations, incomplete }
+}

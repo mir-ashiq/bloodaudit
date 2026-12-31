@@ -1,0 +1,343 @@
+/// The command line. Argument parsing is pure so it can be tested without a host; `run`
+/// reads the audited directory and maps every outcome to a documented exit code:
+///
+///   0  ok: the scan is complete, or the policy holds, or nothing was found
+///   1  findings: a package declares access beyond its grant, `why` found the capability,
+///      `diff` found new access, or `check` found violations
+///   2  usage error
+///   3  input error: a manifest, lock, policy or baseline file is missing, unreadable or malformed
+///   4  inconclusive: the analysis is incomplete, so no verdict is possible
+///   5  internal error in bloodaudit
+///
+/// bloodaudit never runs the compiler, a build step or any code from the audited project:
+/// it reads files under the project and under the package cache, and writes to stdout.
+namespace bloodaudit
+
+pub const VERSION: str = "0.1.0"
+
+pub enum Command {
+    Scan { path: str, json: bool, cache: str },
+    Why { package: str, capability: str, path: str, json: bool, cache: str },
+    Diff { baseline: str, path: str, json: bool, cache: str },
+    Check { policy: str, path: str, json: bool, cache: str },
+    Help,
+    Version,
+}
+
+/// A usage error (exit 2).
+pub struct Usage { pub message: str }
+
+/// Any other failure with its exit code (3 or 5).
+pub struct CliError { pub code: u8, pub message: str }
+
+pub const EXIT_OK: u8 = 0
+pub const EXIT_FINDINGS: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_INPUT: u8 = 3
+pub const EXIT_INCONCLUSIVE: u8 = 4
+pub const EXIT_INTERNAL: u8 = 5
+
+pub fn usage_text() -> str {
+    "bloodaudit ${VERSION}: what each dependency of a Blood project can access
+
+USAGE:
+    bloodaudit scan   [PATH] [--json] [--cache DIR]
+    bloodaudit why    <PACKAGE> <CAPABILITY> [PATH] [--json] [--cache DIR]
+    bloodaudit diff   --baseline FILE [PATH] [--json] [--cache DIR]
+    bloodaudit check  --policy FILE [PATH] [--json] [--cache DIR]
+    bloodaudit --help | --version
+
+COMMANDS:
+    scan    List every package with what package.blood grants it and what its code declares.
+    why     Show the needs rows, layers and call paths by which PACKAGE reaches CAPABILITY.
+    diff    Compare with a baseline saved by `bloodaudit scan --json` and report new access.
+    check   Fail when a dependency exceeds the policy file.
+
+CAPABILITY is one of Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler,
+ffi (native code) or timer (std.perf.now_ns, which needs no capability).
+
+PATH is the project directory holding package.blood (default: the current directory).
+--cache DIR overrides where fetched packages are looked up (default: BLOOD_PKG_CACHE,
+or ~/.cache/blood/v1/pkgs). A dependency whose sources are not there is reported UNKNOWN.
+
+EXIT CODES:
+    0 ok   1 findings   2 usage error   3 input error   4 inconclusive   5 internal error
+
+bloodaudit never runs the compiler or any code from the audited project."
+}
+
+struct Opts { json: bool, cache: str, baseline: str, policy: str, positional: Vec<str> }
+
+fn usage(message: str) -> Usage { Usage { message: message.clone() } }
+
+/// Parse `args` without the program name. Unknown flags, flags given without a value,
+/// flags of another command and extra positional arguments are usage errors.
+pub fn parse(move args: Vec<str>) -> Command fails { Usage } {
+    if args.len() == 0 { return Command.Help }
+    let cmd = args[0].clone()
+    if cmd == "--help" || cmd == "-h" || cmd == "help" { return Command.Help }
+    if cmd == "--version" || cmd == "-V" { return Command.Version }
+    let rest = args[1..args.len()].to_vec()
+    let name = cmd.clone()
+    let o = if cmd == "scan" { parse_opts(move rest, name.clone(), [])? }
+        else if cmd == "why" { parse_opts(move rest, name.clone(), [])? }
+        else if cmd == "diff" { parse_opts(move rest, name.clone(), ["--baseline"])? }
+        else if cmd == "check" { parse_opts(move rest, name.clone(), ["--policy"])? }
+        else { fail usage("unknown command '${cmd}'; run 'bloodaudit --help' for usage") }
+    if cmd == "scan" {
+        let p = one_positional(o.clone(), name.clone())?
+        return Command.Scan { path: p, json: o.json, cache: o.cache.clone() }
+    }
+    if cmd == "why" {
+        if o.positional.len() < 2 || o.positional.len() > 3 { fail usage("'why' takes a package, a capability and optionally a path: bloodaudit why <PACKAGE> <CAPABILITY> [PATH]") }
+        let package = o.positional[0].clone()
+        let capability = o.positional[1].clone()
+        let path = if o.positional.len() > 2 { o.positional[2].clone() } else { "." }
+        return Command.Why { package, capability, path, json: o.json, cache: o.cache.clone() }
+    }
+    if cmd == "diff" {
+        if o.baseline == "" { fail usage("'diff' needs --baseline FILE, written by `bloodaudit scan --json`") }
+        let p = one_positional(o.clone(), name.clone())?
+        return Command.Diff { baseline: o.baseline.clone(), path: p, json: o.json, cache: o.cache.clone() }
+    }
+    // check
+    if o.policy == "" { fail usage("'check' needs --policy FILE") }
+    let p = one_positional(o.clone(), name.clone())?
+    Command.Check { policy: o.policy.clone(), path: p, json: o.json, cache: o.cache.clone() }
+}
+
+/// `why` takes two positionals plus an optional path; the others at most one path.
+fn one_positional(o: Opts, name: str) -> str fails { Usage } {
+    if o.positional.len() > 1 { fail usage("'${name}' takes at most one PATH") }
+    if o.positional.len() == 1 { o.positional[0].clone() } else { "." }
+}
+
+/// Parse flags shared by every command. `extra` names the value-taking flags this
+/// command accepts beyond `--cache`; `--json`, `--help` and `--version` are always read.
+fn parse_opts(move args: Vec<str>, name: str, extra: Vec<str>) -> Opts fails { Usage } {
+    let o = Opts { json: false, cache: "", baseline: "", policy: "", positional: [] }
+    let i: u64 = 0
+    let only_positional = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if only_positional || !a.starts_with("-") || a == "-" {
+            o.positional.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" { only_positional = true; i += 1; continue }
+        if a == "--json" { o.json = true; i += 1; continue }
+        if a == "--cache" {
+            i += 1
+            if i >= args.len() { fail usage("--cache needs a directory after it") }
+            o.cache = args[i].clone()
+            i += 1
+            continue
+        }
+        let took = false
+        for f in extra {
+            if a == f {
+                i += 1
+                if i >= args.len() { fail usage("${f} needs a file after it") }
+                if f == "--baseline" { o.baseline = args[i].clone() }
+                if f == "--policy" { o.policy = args[i].clone() }
+                i += 1
+                took = true
+            }
+        }
+        if took { continue }
+        if a == "--baseline" || a == "--policy" { fail usage("'${a}' is not a flag of '${name}'") }
+        fail usage("unknown flag '${a}' for '${name}'; run 'bloodaudit --help' for usage")
+    }
+    o
+}
+
+/// An input error value (exit 3).
+fn err(message: str) -> CliError { CliError { code: EXIT_INPUT, message: message.clone() } }
+
+priv fn input(message: str) -> () fails { CliError } { fail err(message.clone()) }
+
+/// The directory to audit: `.` by default, a trailing slash or a direct path to
+/// `package.blood` or `workspace.blood` accepted.
+pub fn project_dir(path: str) -> str {
+    let p = if path == "" { "." } else { path.clone() }
+    let p = if p.ends_with("/package.blood") { p[0..p.len() - 14].clone() } else { p.clone() }
+    let p = if p.ends_with("/workspace.blood") { p[0..p.len() - 15].clone() } else { p }
+    let p = if p.ends_with("/") && p.len() > 1 { p[0..p.len() - 1].clone() } else { p.clone() }
+    if p == "" { "." } else { p }
+}
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { CliError } {
+    try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { kind, path: p } => fail err("cannot read '${p}': ${kind}"),
+        std.Malformed => fail err("cannot read '${path}': it is not UTF-8 text")
+    }
+}
+
+priv fn load_project(dir: str, cache: str) -> bloodaudit.graph.Project needs { std.sys.Fs, std.sys.Env } fails { CliError } {
+    try { bloodaudit.graph.load(dir.clone(), cache.clone())? } catch {
+        e => {
+            if e.line == 0 { fail err("cannot audit '${dir}': ${e.file}: ${e.what}") }
+            fail err("cannot audit '${dir}': ${e.file}:${e.line}: ${e.what}")
+        }
+    }
+}
+
+/// Write one line to standard output. A closed pipe ends the output quietly; any other
+/// write failure is an internal error, because the report could not be delivered.
+priv fn out(text: str) needs { std.sys.Stdio } fails { CliError } {
+    try { std.sys.Stdio.write_out_no_sigpipe("${text}\n")? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.BrokenPipe { () } else { fail CliError { code: EXIT_INTERNAL, message: "cannot write to standard output: ${path}: ${kind}" } }
+        }
+    }
+}
+
+priv fn print_json(json: bool, text: str, x: str) needs { std.sys.Stdio } fails { CliError } {
+    if json { out(bloodaudit.render.pretty(x))? } else { out(text)? }
+}
+
+/// Run one command and return its exit code.
+pub fn run(move args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { CliError } {
+    let c = try { parse(move args)? } catch { e => fail CliError { code: EXIT_USAGE, message: e.message.clone() } }
+    match c {
+        Command.Help => { out(usage_text())?; EXIT_OK },
+        Command.Version => { out("bloodaudit ${VERSION}")?; EXIT_OK },
+        Command.Scan { path, json, cache } => {
+            let dir = project_dir(path.clone())
+            let p = load_project(dir.clone(), cache.clone())?
+            let facts = bloodaudit.report.collect(p.clone())
+            let r = bloodaudit.report.build(p, facts)
+            print_json(json, bloodaudit.render.scan_text(r.clone()), std.json.encode(r.clone()))?
+            report_exit(r)
+        },
+        Command.Why { package, capability, path, json, cache } => {
+            let dir = project_dir(path.clone())
+            match bloodaudit.why.parse_target(capability.clone()) {
+                .None => fail CliError { code: EXIT_USAGE, message: "unknown capability '${capability}'; expected Fs, Net, Process, Env, Stdio, Tty, Clock, Random, Db, Scheduler, ffi or timer" },
+                .Some(t) => {
+                    let p = load_project(dir.clone(), cache.clone())?
+                    let node = match p.find(package.clone()) {
+                        .None => fail CliError { code: EXIT_INPUT, message: "'${package}' is not a package of ${p.manifest.name}; packages: ${known(p.nodes.clone())}" },
+                        .Some(n) => n
+                    }
+                    let facts = bloodaudit.report.collect(p.clone())
+                    let w = bloodaudit.scan.build_world(facts.clone())
+                    let f = facts_of(facts.clone(), package.clone())
+                    let out = bloodaudit.why.explain(w, f, node, t)
+                    print_json(json, bloodaudit.render.why_text(out.clone()), std.json.encode(out.clone()))?
+                    if !out.found && out.unknown.len() != 0 { EXIT_INCONCLUSIVE } else if out.found { EXIT_FINDINGS } else { EXIT_OK }
+                }
+            }
+        },
+        Command.Diff { baseline, path, json, cache } => {
+            let dir = project_dir(path.clone())
+            let text = read_file(baseline.clone())?
+            let base = try { std.json.decode<bloodaudit.report.Report>(text)? } catch { e => fail err("'${baseline}' is not a report written by bloodaudit: ${e.format()}") }
+            if base.schema != bloodaudit.report.SCHEMA { input("'${baseline}' has report schema ${base.schema}; bloodaudit ${VERSION} reads schema ${bloodaudit.report.SCHEMA}")? }
+            let p = load_project(dir.clone(), cache.clone())?
+            if base.root.name != p.manifest.name { input("'${baseline}' is a report of '${base.root.name}', not of '${p.manifest.name}'")? }
+            let facts = bloodaudit.report.collect(p.clone())
+            let cur = bloodaudit.report.build(p, facts)
+            let d = bloodaudit.diff.compare(base.clone(), cur.clone())
+            print_json(json, bloodaudit.render.diff_text(d.clone(), baseline.clone(), cur.clone(), base.clone()), std.json.encode(d.clone()))?
+            match d.verdict {
+                "incomplete" => EXIT_INCONCLUSIVE,
+                "new_access" => EXIT_FINDINGS,
+                _ => EXIT_OK
+            }
+        },
+        Command.Check { policy, path, json, cache } => {
+            let dir = project_dir(path.clone())
+            let text = read_file(policy.clone())?
+            let pol = try { bloodaudit.policy.parse_policy(text)? } catch { e => fail err("'${policy}':${e.line}: ${e.what}") }
+            let p = load_project(dir.clone(), cache.clone())?
+            let facts = bloodaudit.report.collect(p.clone())
+            let r = bloodaudit.report.build(p, facts)
+            let res = bloodaudit.policy.check(pol, r.clone())
+            print_json(json, bloodaudit.render.check_text(res.clone(), policy.clone(), r.root.clone()), std.json.encode(res.clone()))?
+            match res.verdict {
+                "incomplete" => EXIT_INCONCLUSIVE,
+                "fail" => EXIT_FINDINGS,
+                _ => EXIT_OK
+            }
+        }
+    }
+}
+
+/// The exit code of `scan`: a report that is not complete cannot be trusted, so that
+/// wins over definite findings; both are still printed.
+pub fn report_exit(r: bloodaudit.report.Report) -> u8 {
+    if !r.complete { EXIT_INCONCLUSIVE } else if r.problems.len() != 0 { EXIT_FINDINGS } else { EXIT_OK }
+}
+
+fn known(nodes: Vec<bloodaudit.graph.Node>) -> str {
+    let names: Vec<str> = []
+    for n in nodes {
+        if n.kind is bloodaudit.graph.NodeKind.Root { continue }
+        if !names.contains(n.name.clone()) { names.push(n.name.clone()) }
+    }
+    std.text.join(bloodaudit.scan.sort_strings(names), ", ")
+}
+
+fn facts_of(facts: Vec<bloodaudit.scan.Facts>, name: str) -> bloodaudit.scan.Facts {
+    for f in facts {
+        if f.name == name { return f.clone() }
+    }
+    bloodaudit.scan.Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: ["internal: facts missing"], files: 0 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let code = try { run(move args)? } catch { e => { std.sys.Stdio.eprintln("bloodaudit: ${e.message}"); e.code } }
+    code
+}
+
+test "cli: no arguments prints help" {
+    let c = parse([])?
+    assert c is Command.Help
+    assert parse(["--help"])? is Command.Help
+    assert parse(["-h"])? is Command.Help
+    assert parse(["--version"])? is Command.Version
+}
+
+test "cli: scan takes an optional path and flags in any order" {
+    let _ = match parse(["scan"])? { Command.Scan { path, json, cache } => { assert path == "."; assert !json; assert cache == "" }, _ => () };
+    let _ = match parse(["scan", "--json", "proj", "--cache", "/c"])? { Command.Scan { path, json, cache } => { assert path == "proj"; assert json; assert cache == "/c" }, _ => () };
+}
+
+test "cli: why, diff and check need their arguments" {
+    let _ = match parse(["why", "http", "Net"])? { Command.Why { package, capability, path } => { assert package == "http"; assert capability == "Net"; assert path == "." }, _ => () };
+    let _ = match parse(["why", "http", "Net", "app", "--json"])? { Command.Why { path, json, cache } => { assert path == "app"; assert json; assert cache == "" }, _ => () };
+    let _ = match parse(["diff", "--baseline", "b.json", "app"])? { Command.Diff { baseline, path } => { assert baseline == "b.json"; assert path == "app" }, _ => () };
+    let _ = match parse(["check", "--policy", "p.blood"])? { Command.Check { policy, path } => { assert policy == "p.blood"; assert path == "." }, _ => () };
+}
+
+test "cli: usage errors" {
+    let bad: Vec<Vec<str>> = [["bogus"], ["scan", "--jsn"], ["scan", "--cache"], ["scan", "a", "b"], ["why", "http"], ["why", "http", "Net", "a", "b"], ["diff"], ["diff", "--baseline", "b", "--policy", "p"], ["check"], ["check", "--policy"], ["scan", "--policy", "p"], ["scan", "-x"]]
+    for i in 0..bad.len() {
+        let r = try { let _ = parse(bad[i].clone())?; "" } catch { e => e.message.clone() }
+        assert r.len() != 0
+    }
+}
+
+test "cli: the usage message names what was wrong" {
+    let a = try { let _ = parse(["scan", "--jsn"])?; "" } catch { e => e.message.clone() }
+    assert a.contains("--jsn") && a.contains("--help")
+    let b = try { let _ = parse(["scan", "--policy", "p"])?; "" } catch { e => e.message.clone() }
+    assert b.contains("--policy") && b.contains("not a flag")
+}
+
+test "cli: a dash argument is a path and -- ends the flags" {
+    let _ = match parse(["scan", "--", "--json"])? { Command.Scan { path, json } => { assert path == "--json"; assert !json }, _ => () };
+    let _ = match parse(["scan", "-"])? { Command.Scan { path } => { assert path == "-" }, _ => () };
+}
+
+test "cli: project directory normalisation" {
+    assert project_dir("") == "."
+    assert project_dir("app/") == "app"
+    assert project_dir("app/package.blood") == "app"
+    assert project_dir("/x/workspace.blood") == "/x"
+    assert project_dir("/") == "/"
+    assert project_dir(".") == "."
+}

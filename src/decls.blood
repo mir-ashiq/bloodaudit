@@ -129,6 +129,36 @@ priv fn Cursor.group(mut c: Cursor) -> () fails { bloodaudit.lex.LexError } {
     fail c.fail("unbalanced '${open}'")
 }
 
+/// In a body, `<` opens a generic argument list only when a matching `>` closes it over
+/// type-like tokens and a `(` follows, as in `f<T>(x)`. Anywhere else it is a comparison
+/// (`if cur < cost {`), and skipping to the next `>` would swallow the rest of the block.
+priv fn Cursor.body_generics(mut c: Cursor) {
+    if !c.is_punct("<") { return }
+    let j = c.i + 1
+    let depth: u64 = 1
+    while j < c.toks.len() {
+        let t = c.toks[j]
+        if !t.ident {
+            if t.text == "." || t.text == "," || t.text == ";" || t.text == "[" || t.text == "]" { j += 1; continue }
+            if t.text == "<" { depth += 1; j += 1; continue }
+            if t.text == ">" {
+                depth -= 1
+                j += 1
+                if depth == 0 {
+                    // A call follows: this was `name<..>(`.
+                    if j < c.toks.len() && !c.toks[j].ident && c.toks[j].text == "(" { c.i = j }
+                    return
+                }
+                continue
+            }
+            // An operator, bracket or string: a comparison, not a type list.
+            return
+        }
+        if t.is_string() { return }
+        j += 1
+    }
+}
+
 /// A `needs { a, b }` list of dotted names. The cursor sits on `needs`.
 priv fn Cursor.needs_list(mut c: Cursor) -> Vec<str> fails { bloodaudit.lex.LexError } {
     let out: Vec<str> = []
@@ -198,7 +228,7 @@ priv fn Cursor.body(mut c: Cursor) -> (Vec<Call>, Vec<Vec<str>>, Vec<u64>, Vec<u
         }
         if is_keyword(t.text) { c.i += 1; continue }
         let name = c.dotted()?
-        if c.is_punct("<") { c.generics() }
+        c.body_generics()
         if c.is_punct("(") {
             calls.push(Call { name: name.clone(), line: t.line })
             c.group()?

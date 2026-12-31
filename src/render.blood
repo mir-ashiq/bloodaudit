@@ -1,0 +1,299 @@
+/// Human-readable output for the four commands. Every line is derived from the report
+/// and never from the environment or the clock, so the same project prints the same text.
+/// Nothing here decides anything: exit codes come from the report's verdicts in `main`.
+namespace bloodaudit.render
+
+/// Pretty-print the compact JSON that `std.json.encode` writes: a newline after every
+/// `,` and after an opening brace or bracket, two spaces per level. Strings are copied
+/// untouched, and an empty object or list stays on one line.
+pub fn pretty(json: str) -> str {
+    let parts: Vec<str> = []
+    let depth: u64 = 0
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    let n = json.len()
+    while i < n {
+        let c = json.byte(i)
+        if in_str {
+            parts.push(json[i..i + 1].clone())
+            if esc { esc = false } else if c == '\\' { esc = true } else if c == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if c == '"' {
+            in_str = true
+            parts.push("\"")
+        } else if c == '{' || c == '[' {
+            let close: u8 = if c == '{' { '}' } else { ']' }
+            if i + 1 < n && json.byte(i + 1) == close {
+                parts.push(json[i..i + 2].clone())
+                i += 2
+                continue
+            }
+            depth += 1
+            parts.push("${json[i..i + 1].clone()}\n${indent(depth)}")
+        } else if c == '}' || c == ']' {
+            depth -= 1
+            parts.push("\n${indent(depth)}${json[i..i + 1].clone()}")
+        } else if c == ',' {
+            parts.push(",\n${indent(depth)}")
+        } else if c == ':' {
+            parts.push(": ")
+        } else {
+            parts.push(json[i..i + 1].clone())
+        }
+        i += 1
+    }
+    std.text.join(parts, "")
+}
+
+fn indent(depth: u64) -> str { std.text.repeat("  ", depth) }
+
+/// `.Fs .Net`, or `(none)`.
+pub fn caps_text(caps: Vec<bloodaudit.caps.Cap>) -> str {
+    let parts = [".${w}" for w in bloodaudit.caps.words(caps)]
+    if parts.len() == 0 { "(none)" } else { std.text.join(parts, " ") }
+}
+
+fn pad(s: str, w: u64) -> str {
+    if s.len() >= w { s } else { "${s}${std.text.repeat(" ", w - s.len())}" }
+}
+
+fn chain(via: Vec<str>) -> str { std.text.join(via, " -> ") }
+
+/// `["Fs", "Net"]` as `.Fs .Net`.
+fn words_dotted(words: Vec<str>) -> str {
+    let parts = [".${w}" for w in words]
+    std.text.join(parts, " ")
+}
+
+/// The flags column of the scan table: what needs a second look.
+pub fn flags(p: bloodaudit.report.PackageOut) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.granted.unlimited { out.push("UNLIMITED") }
+    if p.declared.status != "ok" { out.push("UNKNOWN") }
+    if p.beyond_grant.len() != 0 { out.push("BEYOND-GRANT") }
+    if p.granted.unlocked { out.push("unlocked") }
+    if p.ffi is .Some(_) || p.granted.allow_ffi { out.push("ffi") }
+    if p.implicit.len() != 0 { for i in p.implicit.clone() { out.push(i.clone()) } }
+    if p.declared.indirect_caps.len() != 0 { out.push("indirect") }
+    if bloodaudit.caps.can_exfiltrate(bloodaudit.caps.union(p.granted.caps.clone(), p.reaches())) { out.push("fs+net") }
+    if p.over_granted.len() != 0 { out.push("over-granted") }
+    if p.has_main { out.push("main") }
+    out
+}
+
+/// The text of `bloodaudit scan`.
+pub fn scan_text(r: bloodaudit.report.Report) -> str {
+    let lines: Vec<str> = []
+    let deps = r.deps().len()
+    lines.push("bloodaudit scan: ${r.root.name} ${r.root.version}")
+    lines.push("packages: ${r.packages.len()} (${deps} dependencies, ${r.packages.len() - deps} audited package and workspace members)")
+    if r.toolchain_pin != "" { lines.push("toolchain pin: ${r.toolchain_pin}") }
+    lines.push("complete: ${if r.complete { "yes" } else { "no" }}")
+    lines.push("")
+    lines.push("granted  what package.blood lets the package use; the compiler refuses code that goes beyond it")
+    lines.push("declared what the package's own code asks for through needs { .. }, resolved through its services")
+    lines.push("")
+    // The table.
+    let names = ["${p.name} ${p.version}" for p in r.packages.clone()]
+    let kinds = [p.kind.clone() for p in r.packages.clone()]
+    let granted = [if p.granted.unlimited { "(unlimited)" } else { caps_text(p.granted.caps.clone()) } for p in r.packages.clone()]
+    let declared: Vec<str> = [if p.declared.status == "ok" { caps_text(p.reaches()) } else { "${caps_text(p.reaches())} ?" } for p in r.packages.clone()]
+    let flag_lists = [flags(p.clone()) for p in r.packages.clone()]
+    let flag_text = [std.text.join(f, ", ") for f in flag_lists.clone()]
+    let w_name = widest(names.clone(), 18)
+    let w_kind = widest(kinds.clone(), 11)
+    let w_granted = widest(granted.clone(), 8)
+    let w_declared = widest(declared.clone(), 9)
+    lines.push("${pad("PACKAGE", w_name)}  ${pad("KIND", w_kind)}  ${pad("GRANTED", w_granted)}  ${pad("DECLARED", w_declared)}  FLAGS")
+    for i in 0..r.packages.len() {
+        lines.push("${pad(names[i].clone(), w_name)}  ${pad(kinds[i].clone(), w_kind)}  ${pad(granted[i].clone(), w_granted)}  ${pad(declared[i].clone(), w_declared)}  ${flag_text[i].clone()}")
+    }
+    // What a table row cannot hold.
+    let details: Vec<str> = []
+    for p in r.packages.clone() {
+        for d in detail_lines(p) { details.push(d.clone()) }
+    }
+    if details.len() != 0 {
+        lines.push("")
+        lines.push("DETAILS")
+        for d in move details { lines.push(d.clone()) }
+    }
+    lines.push("")
+    for pr in r.problems.clone() { lines.push("PROBLEM: ${pr}") }
+    if !r.complete {
+        let n = count_unknown(r.packages.clone())
+        lines.push("INCOMPLETE: ${n} package(s) could not be analyzed completely (marked UNKNOWN); their access is not fully known.")
+    }
+    if r.problems.len() == 0 && r.complete { lines.push("No dependency declares access beyond its grant.") }
+    std.text.join(lines, "\n")
+}
+
+fn widest(xs: Vec<str>, min: u64) -> u64 {
+    let w = min
+    for x in xs {
+        if x.len() > w { w = x.len() }
+    }
+    w
+}
+
+fn count_unknown(ps: Vec<bloodaudit.report.PackageOut>) -> u64 {
+    let n: u64 = 0
+    for p in ps {
+        if p.declared.status != "ok" { n += 1 }
+    }
+    n
+}
+
+/// The lines under DETAILS for one package: everything the table's flags stand for.
+pub fn detail_lines(p: bloodaudit.report.PackageOut) -> Vec<str> {
+    let out: Vec<str> = []
+    let interesting = p.via.len() != 0 && p.kind != "root" || p.declared.indirect.len() != 0 || p.ffi is .Some(_) || p.implicit.len() != 0
+        || p.declared.status != "ok" || p.notes.len() != 0 || p.beyond_grant.len() != 0 || p.over_granted.len() != 0
+        || p.declared.in_tests.len() != 0 || p.granted.test_caps.len() != 0 && p.local || p.granted.allow_callbacks.len() != 0
+    if !interesting { return out }
+    out.push("")
+    out.push("${p.name} ${p.version}  (${p.kind}, ${if p.local { "local" } else { "from ${p.source.kind}" }})")
+    if p.kind != "root" && p.via.len() != 0 {
+        for v in p.via.clone() { out.push("  via        ${chain(v.clone())}") }
+    }
+    if p.granted.unlimited {
+        out.push("  granted    (unlimited): a local package without caps, trusted like your own code")
+    } else {
+        let how = if p.granted.grant_via.len() != 0 { " (${std.text.join(p.granted.grant_via.clone(), ", ")})" } else { "" }
+        out.push("  granted    ${caps_text(p.granted.caps.clone())}${how}")
+        if p.over_granted.len() != 0 { out.push("  unused     ${caps_text(p.over_granted.clone())} granted but not used by its code; removing them from package.blood shrinks what it could do") }
+    }
+    for i in p.declared.indirect.clone() {
+        out.push("  indirect   .${bloodaudit.caps.Cap.word(i.cap)} through ${i.service}, whose layer ${i.layer} (${i.package}) needs it")
+    }
+    for d in p.declared.demands.clone() {
+        let layers = ["${l.layer} (${l.package})${if l.caps.len() != 0 { " needs " } else { "" }}${caps_text(l.caps.clone())}" for l in d.layers.clone()]
+        if d.layers.len() == 0 { out.push("  demands    ${d.service}: provided by its caller; no layer in the project implements it") }
+        else { out.push("  demands    ${d.service}: provided by its caller; layers ${std.text.join(layers, "; ")}") }
+    }
+    match p.ffi.clone() {
+        .Some(f) => {
+            out.push("  native     can run code outside the compiler's checks:")
+            for s in f.symbols.clone() { out.push("               ffi symbol ${s}") }
+            for s in f.c_sources.clone() { out.push("               C source ${s}") }
+            for s in f.libs.clone() { out.push("               library ${s}") }
+            for s in f.archive_urls.clone() { out.push("               archive ${s}") }
+            for s in f.extern_services.clone() { out.push("               extern service ${s}") }
+            if f.uses_libc { out.push("               uses std.os.Libc") }
+            if f.uses_unsafe { out.push("               uses std.Unsafe") }
+        },
+        .None => ()
+    }
+    for cb in p.granted.allow_callbacks.clone() { out.push("  callbacks  may register native callbacks: ${cb}") }
+    for i in p.implicit.clone() { out.push("  implicit   ${i}: reads the clock with std.perf.now_ns, which needs no capability") }
+    if p.declared.in_tests.len() != 0 { out.push("  in tests   ${caps_text(p.declared.in_tests.clone())} named only in *_tests.blood files, which run under blood test") }
+    if p.granted.test_caps.len() != 0 && p.local { out.push("  test caps  ${words_dotted(p.granted.test_caps.clone())} granted to test code by the manifest") }
+    for n in p.notes.clone() { out.push("  note       ${n}") }
+    if p.beyond_grant.len() != 0 { out.push("  BEYOND     declares ${caps_text(p.beyond_grant.clone())} beyond its grant; the compiler refuses such a package") }
+    for u in p.declared.unknown.clone() { out.push("  UNKNOWN    ${u}") }
+    out
+}
+
+/// The word for a capability or special target as the user wrote it on the command line.
+fn cap_label(capability: str) -> str { if capability == "ffi" || capability == "timer" { capability } else { ".${capability}" } }
+
+/// The text of `bloodaudit why`.
+pub fn why_text(w: bloodaudit.why.WhyOut) -> str {
+    let lines: Vec<str> = []
+    lines.push("why: ${w.package} and ${cap_label(w.capability.clone())}")
+    lines.push("")
+    if w.evidence.len() == 0 && !w.found {
+        lines.push("NOT FOUND: nothing in ${w.package} reaches ${cap_label(w.capability.clone())}, and its grant does not include it.")
+    } else {
+        for e in w.evidence.clone() {
+            let where = if e.file == "" { "" } else { "  ${e.file}:${e.line}" }
+            lines.push("FOUND [${e.kind}]  ${if e.definition == "" { "(no single definition)" } else { e.definition }}${where}")
+            for n in e.needs.clone() { lines.push("    needs    ${n}") }
+            if e.path.len() != 0 { lines.push("    chain    ${std.text.join(e.path.clone(), " -> ")}") }
+            if e.callers.len() == 0 && e.kind != "granted" && e.kind != "implicit" { lines.push("    callers  none found from a public function; it may be reached another way") }
+            for c in e.callers.clone() { lines.push("    callers  ${std.text.join(c.clone(), " -> ")}") }
+            lines.push("")
+        }
+        if w.evidence.len() == 0 { lines.push("FOUND: ${w.package} is a local package without caps, so it has every capability, including ${cap_label(w.capability.clone())}.") }
+    }
+    if w.unknown.len() != 0 {
+        lines.push("INCOMPLETE: the analysis of ${w.package} is not complete, so there may be more:")
+        for u in w.unknown.clone() { lines.push("  - ${u}") }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn change_text(c: bloodaudit.diff.Change, cur: bloodaudit.report.Report) -> str {
+    let caps = caps_text(c.caps.clone())
+    if c.kind == "package_added" {
+        let granted = match cur.find(c.package.clone()) { .Some(p) => if p.granted.unlimited { " (unlimited)".clone() } else { " ${caps_text(p.granted.caps.clone())}" }, .None => " (not in the report)" }
+        return "new package ${c.to}; its code reaches ${caps}; granted${granted}"
+    }
+    match c.kind {
+        "package_added" => "new package ${c.to}; its code reaches ${caps}" ,
+        "package_removed" => "package removed (was ${c.from})",
+        "version_changed" => "version ${c.from} -> ${c.to}",
+        "granted_caps_added" => "the grant now includes ${caps}",
+        "granted_caps_removed" => "the grant no longer includes ${caps}",
+        "allow_ffi_enabled" => "the grant now allows native code (allow_ffi)",
+        "callbacks_added" => "the grant now allows native callbacks: ${c.to}",
+        "declared_caps_added" => "its code now requires ${caps}",
+        "declared_caps_removed" => "its code no longer requires ${caps}",
+        "indirect_caps_added" => "its code now reaches ${caps} through a service it asks its caller for",
+        "implicit_added" => "its code now uses ${c.to}: host access that needs no capability",
+        "ffi_started" => "its code now uses native code",
+        "unlimited_started" => "it is now a local package without caps, so it has every capability",
+        _ => c.kind.clone()
+    }
+}
+
+/// The text of `bloodaudit diff`. `base` names the baseline in the heading.
+pub fn diff_text(d: bloodaudit.diff.DiffOut, baseline_file: str, cur: bloodaudit.report.Report, base: bloodaudit.report.Report) -> str {
+    let lines: Vec<str> = []
+    lines.push("diff: ${cur.root.name} ${cur.root.version} against ${baseline_file} (${base.tool}, ${base.root.name} ${base.root.version})")
+    lines.push("")
+    let added: Vec<bloodaudit.diff.Change> = []
+    let other: Vec<bloodaudit.diff.Change> = []
+    for c in d.changes.clone() {
+        if bloodaudit.diff.adds_access(c.kind.clone()) { added.push(c.clone()) } else { other.push(c.clone()) }
+    }
+    if added.len() == 0 { lines.push("NEW ACCESS: none") }
+    else {
+        lines.push("NEW ACCESS")
+        for c in added.clone() { lines.push("  + ${c.package}: ${change_text(c.clone(), cur.clone())}") }
+    }
+    lines.push("")
+    if other.len() == 0 { lines.push("OTHER CHANGES: none") }
+    else {
+        lines.push("OTHER CHANGES")
+        for c in other.clone() { lines.push("  ~ ${c.package}: ${change_text(c.clone(), cur.clone())}") }
+    }
+    for i in d.incomplete.clone() { lines.push("INCOMPLETE: ${i}") }
+    lines.push("")
+    lines.push("verdict: ${d.verdict} (${added.len()} change(s) add access, ${other.len()} other)")
+    std.text.join(lines, "\n")
+}
+
+/// The text of `bloodaudit check`. `policy_file` names the policy in the heading.
+pub fn check_text(c: bloodaudit.policy.CheckResult, policy_file: str, root: bloodaudit.report.RootOut) -> str {
+    let lines: Vec<str> = []
+    lines.push("check: ${root.name} ${root.version} against ${policy_file}")
+    lines.push("")
+    if c.violations.len() == 0 { lines.push("VIOLATIONS: none") }
+    else {
+        lines.push("VIOLATIONS")
+        for v in c.violations.clone() { lines.push("  FAIL  ${pad(v.package.clone(), 20)} ${v.rule}: ${v.message}") }
+    }
+    lines.push("")
+    if c.incomplete.len() == 0 { lines.push("NOT FULLY ANALYZED: none") }
+    else {
+        lines.push("NOT FULLY ANALYZED")
+        for i in c.incomplete.clone() { lines.push("  ?     ${pad(i.package.clone(), 20)} ${std.text.join(i.reasons.clone(), "; ")}") }
+    }
+    lines.push("")
+    lines.push("verdict: ${c.verdict} (${c.violations.len()} violation(s), ${c.incomplete.len()} package(s) not fully analyzed)")
+    std.text.join(lines, "\n")
+}

@@ -138,3 +138,22 @@ test "decls: a lexer error is reported with the line of the construct" {
     assert err.line == 2
     assert err.what.contains("unterminated")
 }
+
+test "decls: a comparison is not a generic argument list" {
+    let src = "fn spend(cost: u64) -> bool {\n    if cost < 10 {\n        return true\n    }\n    loop (cur: u64 = load()) {\n        if cur <= cost { break false }\n        if a > b && c >= d { continue(cur) }\n    }\n    false\n}\n"
+    let d = extract(src.clone())?
+    assert d.defs.len() == 1
+    assert d.defs[0].name == "spend"
+    // The declarations after the comparison are still seen.
+    let two = extract("${src}fn later() needs { std.sys.Net } { () }")?
+    assert two.defs.len() == 2 && two.defs[1].needs == ["std.sys.Net"]
+}
+
+test "decls: generic calls are still calls, and their arguments are not" {
+    let src = "fn f() {\n    let a = std.num.min<u64>(1, 2)\n    let b = wrap<Vec<u64>>(a)\n    let c = x.min(1)\n    if a < b { c }\n}\n"
+    let d = extract(src)?
+    assert std.text.join([c.name.clone() for c in d.defs[0].calls.clone()], " ") == "std.num.min wrap x.min"
+    assert d.defs[0].calls[0].name == "std.num.min"
+    assert d.defs[0].calls[1].name == "wrap"
+    assert d.defs[0].calls[2].name == "x.min"
+}
