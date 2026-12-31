@@ -1,0 +1,10 @@
+/// safe-to-run: a dependency may use the clock and nothing else. No files, no network,
+/// no processes, no environment, no native code, no clock reads without a capability.
+/// Any package that could not be fully analyzed fails the check.
+Audit {
+    max_caps: [.Clock]
+    allow_ffi: false
+    allow_timer: false
+    allow_unlimited: false
+    fail_on_unknown: true
+}

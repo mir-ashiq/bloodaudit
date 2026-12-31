@@ -1,0 +1,39 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.28"
+      BLOOD_TOOLCHAIN_AUTO: "0"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Types and effects
+        run: blood check
+      - name: Tests
+        run: blood test
+      - name: Lint
+        run: blood lint
+      - name: Build
+        run: blood build -o bloodaudit
+      - name: Command line against the fixtures
+        run: |
+          set -e
+          ./bloodaudit scan --cache fixtures/cache fixtures/apps/basic
+          ./bloodaudit scan --json --cache fixtures/cache fixtures/apps/basic > /tmp/baseline.json
+          ./bloodaudit diff --baseline /tmp/baseline.json --cache fixtures/cache fixtures/apps/basic
+          ./bloodaudit why netprobe Net --cache fixtures/cache fixtures/apps/basic && exit 1 || test $? -eq 1
+          ./bloodaudit check --policy examples/safe-to-run.blood --cache fixtures/cache fixtures/apps/basic && exit 1 || test $? -eq 1
+          ./bloodaudit check --policy examples/safe-to-deploy.blood --cache fixtures/cache fixtures/apps/basic >/dev/null && exit 1 || test $? -eq 1
+          ./bloodaudit check --policy fixtures/policies/deny-all.blood --cache fixtures/cache fixtures/apps/unfetched >/dev/null && exit 1 || test $? -eq 4
+          ./bloodaudit scan --cache fixtures/cache fixtures/apps/broken-lock && exit 1 || test $? -eq 3
+          ./bloodaudit bogus && exit 1 || test $? -eq 2

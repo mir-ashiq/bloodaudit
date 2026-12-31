@@ -95,6 +95,67 @@ def app(name, deps, entries, extra_files=None, manifest_text=None, lock_text=Non
         write(os.path.join(d, rel), text)
 
 
+README = """# Fixtures
+
+Every file here is plain text, written by `scripts/make_fixtures.py`. Nothing in this
+directory is executed: bloodaudit only reads it. `apps/*` are audited projects, `cache/`
+stands in for the fetched-package cache (`~/.cache/blood/v1/pkgs`), `workspace/` is a
+workspace, and `policies/` and `baselines/` feed `check` and `diff`.
+
+Run a fixture from the project root:
+
+    ./bloodaudit scan --cache fixtures/cache fixtures/apps/basic
+
+## Packages in the fake cache
+
+| Package | What it contains | What bloodaudit must report |
+|---|---|---|
+| `netprobe 0.1.0` | `fetch` needs `std.sys.Net`; the words `needs { std.sys.Fs }`, `Process`, `Env`, `Random`, `Db`, `Tty`, `Clock` appear only in a doc comment, a line comment, a plain string, a raw string `r#".."#`, a block string, an interpolated string and a C string; a char literal `'{'` | declared `.Net` only, nothing else |
+| `netprobe 0.2.0` | adds `fetch_cached` needing `Net` and `Fs`, and a `std.perf.now_ns()` call | declared `.Net .Fs`, implicit `timer` |
+| `quiet 1.0.0` | pure functions; `quiet_tests.blood` holds `needs { std.sys.Net }` | declared nothing; `in_tests: [.Net]` |
+| `tick 1.0.0` | `std.perf.now_ns()` and `std.perf.heap_allocs()`, no `needs` at all | declared nothing, implicit `timer` |
+| `native 1.0.0` | `ffi: Ffi { symbols, linux: Link { c_sources, libs }, archives }` and an `extern service` | `ffi` with the symbols, sources, libs, archive URL and the extern service |
+| `relay 1.0.0` | a `service Store`, an in-memory layer, and `save`/`load` that need `Store` | declared nothing by itself; indirect `.Fs` through the app's `Disk` layer |
+| `beyond 1.0.0` | `dial` needs `std.sys.Net` | with a grant of `.Fs` only: `beyond_grant: [.Net]` |
+| `loop 1.0.0` | two services whose layers need each other | resolved once, `status: ok`, no capability (a cycle is followed once, not unknown) |
+| `hosts 1.0.0` | one function needing `std.sys.Host` | the eight host capabilities |
+| `allcaps 1.0.0` | one function per capability word, plus `std.sys.Dns`, `std.sys.Unix`, `std.sys.Threads`, `std.os.Libc` | ten capabilities plus `Ffi` |
+| `composite 1.0.0` | `layer Both = { Timed, Config }` and a function needing `Both` | declared `.Clock .Env` |
+| `sneaky 1.0.0` | declares `Fs` and `Net`; the app grants `.Net` | `beyond_grant: [.Fs]`, so `scan` exits 1 |
+
+## Applications
+
+| App | Contents | Exit | Why |
+|---|---|---|---|
+| `basic` | netprobe 0.1.0, quiet, relay, composite, hosts; the app provides `Disk: relay.Store needs { std.sys.Fs }` | 0 | complete, nothing beyond its grant; relay shows indirect `.Fs` |
+| `upgraded` | `basic` 0.2.0 with netprobe 0.2.0 and a grant of `.Net .Fs` | 0 | the project to compare against a `basic` baseline: `diff` exits 1 |
+| `kitchen` | allcaps (allow_ffi), native (allow_ffi), tick, sneaky | 1 | sneaky declares `.Fs` beyond its grant |
+| `cycle` | loop | 0 | a cycle between services is followed once; nothing is unknown |
+| `unfetched` | netprobe pinned to a hash that is not in the cache | 4 | sources not available |
+| `unlocked` | quiet, with no package.lock | 4 | contents not pinned |
+| `escape` | a `.Path` of `/etc` | 4 | not a relative path, so never read |
+| `missing-path` | a `.Path` to a directory without package.blood | 4 | unknown |
+| `unlexable` | a source file with an unterminated string | 4 | unknown, reported at the line where the string opens |
+| `broken-manifest` | an unknown manifest field | 3 | input error |
+| `broken-lock` | `caps: [.Network]` in the lock | 3 | input error |
+| `no-manifest` | no package.blood | 3 | input error |
+| `local` | a `.Path` dependency `near` without `caps` | 0 | `near` is unlimited; `check` refuses it unless `allow_unlimited` |
+| `escaping-src` | `src: "../../etc"` | 4 | the source directory must be inside the package |
+| `escape-name` | a source file whose name holds an escape sequence | 0 | the name is printed with the control byte replaced |
+
+`workspace/` is a workspace with members `ws-app` and `ws-lib`: `ws-app` depends on
+`ws-lib` through `../ws-lib`, `ws-lib` (no `caps`, so unlimited) depends on netprobe,
+the workspace pins `toolchain: "0.0.28"` and carries a grant for `ws-lib -> netprobe`.
+
+## Policies and baselines
+
+- `policies/deny-all.blood`: nothing allowed, fail on unknown.
+- `policies/safe-to-deploy.blood`: `.Clock` at most, no native code, no timer, netprobe may use `.Net`.
+- `policies/trusting.blood`: everything allowed, unknown tolerated.
+- `policies/misspelled.blood`, `two-rules.blood`, `bad-cap.blood`, `not-json.blood`: refused (exit 3).
+- `baselines/not-json.json`, `wrong-schema.json`, `other-root.json`, `unknown-key.json`: refused (exit 3).
+"""
+
 def main():
     if os.path.isdir(ROOT):
         shutil.rmtree(ROOT)
@@ -367,6 +428,14 @@ pub fn main() -> () {
           'Package { name: "unlexable", version: "0.1.0", src: "src", deps: [] }\n')
     write(os.path.join(ROOT, "apps", "unlexable", "src", "main.blood"),
           'namespace unlexable\n\npub fn broken() -> str { "never closed\n')
+    # A manifest whose src leaves the package, and a file name carrying an escape sequence.
+    write(os.path.join(ROOT, "apps", "escaping-src", "package.blood"),
+          'Package { name: "escaping-src", version: "0.1.0", src: "../../etc", entry: "escaping-src.main", deps: [] }\n')
+    os.makedirs(os.path.join(ROOT, "apps", "escape-name", "src"), exist_ok=True)
+    write(os.path.join(ROOT, "apps", "escape-name", "package.blood"),
+          'Package { name: "escape-name", version: "0.1.0", src: "src", entry: "escape-name.main", deps: [] }\n')
+    write(os.path.join(ROOT, "apps", "escape-name", "src", "weird\x1b[31mname.blood"),
+          'namespace escape-name\n\npub fn dial() needs { std.sys.Net } { () }\n')
 
     # A workspace: two members, one depending on the other and on a fetched package.
     ws = os.path.join(ROOT, "workspace")
@@ -411,6 +480,7 @@ Audit {
     write(os.path.join(base, "other-root.json"), '{"schema": 1, "tool": "bloodaudit 0.1.0", "root": {"name": "someone-else", "version": "0.1.0"}, "toolchain_pin": "", "complete": true, "problems": [], "packages": []}\n')
     write(os.path.join(base, "unknown-key.json"), '{"schema": 1, "tool": "bloodaudit 0.1.0", "root": {"name": "basic", "version": "0.1.0"}, "toolchain_pin": "", "complete": true, "problems": [], "packages": [], "surprise": true}\n')
 
+    write(os.path.join(ROOT, "README.md"), README)
     print("fixtures written to", ROOT)
 
 

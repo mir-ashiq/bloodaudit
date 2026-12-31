@@ -1,3 +1,5 @@
 .blood/
 bloodaudit
 bloodaudit-baseline.json
+core
+core.*

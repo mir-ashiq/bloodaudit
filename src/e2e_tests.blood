@@ -96,7 +96,7 @@ test "e2e: every capability, native code and the timer are reported for kitchen"
 
 test "e2e: exit codes for incomplete, malformed and usage errors" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
-        for app in ["unfetched", "unlocked", "escape", "missing-path", "unlexable"] {
+        for app in ["unfetched", "unlocked", "escape", "missing-path", "unlexable", "escaping-src"] {
             let (code, out, _) = scan(app, false)?
             assert code == EXIT_INCONCLUSIVE
             assert out.contains("INCOMPLETE")
@@ -140,8 +140,20 @@ test "e2e: the unknown reasons say what could not be analyzed" {
         let r = report_of(json)?
         let u = pkg(r, "unlexable")
         assert u.declared.status == "unknown" && u.declared.unknown[0].contains("src/main.blood:3")
+        let (_, json, _) = scan("escaping-src", true)?
+        let r = report_of(json)?
+        let e = pkg(r, "escaping-src")
+        assert e.declared.status == "unknown" && e.declared.unknown[0].contains("not a relative path inside the package")
     }
 }
+
+test "e2e: a file name with an escape sequence cannot inject terminal codes" {
+        provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+            let (code, out, _) = cli(["why", "escape-name", "Net", "--cache", "fixtures/cache", "fixtures/apps/escape-name"])?
+            assert code == EXIT_FINDINGS
+            assert out.contains("weird?[31mname.blood:3") && out.contains("\u{1b}") == false
+        }
+    }
 
 test "e2e: why names the definition, its line and the call path" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Capture } {

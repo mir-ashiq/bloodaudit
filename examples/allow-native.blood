@@ -1,0 +1,14 @@
+/// A policy for a project that has read the native code it links. Named packages may
+/// run native code; everything else is still held to the list. Unknown packages are
+/// reported but do not fail the check, for use before every dependency was fetched.
+Audit {
+    max_caps: [.Clock, .Fs, .Net, .Process, .Env, .Stdio, .Tty, .Random, .Db, .Scheduler]
+    allow_ffi: false
+    allow_timer: true
+    allow_unlimited: false
+    fail_on_unknown: false
+    deps: [
+        Dep { name: "tls.awslc", caps: [.Fs, .Random], allow_ffi: true }
+        Dep { name: "quic", caps: [.Clock, .Fs, .Net], allow_ffi: true }
+    ]
+}

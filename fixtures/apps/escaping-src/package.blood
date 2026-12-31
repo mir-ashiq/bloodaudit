@@ -1,0 +1,1 @@
+Package { name: "escaping-src", version: "0.1.0", src: "../../etc", entry: "escaping-src.main", deps: [] }

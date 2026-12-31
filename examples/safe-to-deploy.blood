@@ -1,0 +1,16 @@
+/// safe-to-deploy: what a service may let its dependencies do in production. Pure
+/// packages, parsers and data formats need nothing; the few that talk to the world are
+/// named with exactly what they use. Native code and the cap-free timer are refused.
+Audit {
+    max_caps: [.Clock]
+    allow_ffi: false
+    allow_timer: false
+    allow_unlimited: false
+    fail_on_unknown: true
+    include_tests: false
+    deps: [
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "bsqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "config", caps: [.Env, .Fs] }
+    ]
+}

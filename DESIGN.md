@@ -72,8 +72,10 @@ questions and the report keeps them apart.
 
 From these the report derives:
 
-- `beyond_grant`: declared but not granted. Empty for anything the compiler accepted;
-  non-empty means a refused package or a tampered lock.
+- `beyond_grant`: declared but not granted, counting only what the package declares
+  itself (its functions and its own layers; `Ffi` is granted through `allow_ffi`).
+  Empty for anything the compiler accepted; non-empty means a refused package or a
+  tampered lock. Indirect access never counts here: the compiler does not refuse it.
 - `over_granted`: granted but nothing declares it. An unused power "is there for the next
   version, or for an attacker", so it is worth removing.
 - `indirect`: capabilities behind a user-defined service the package asks for, found by
@@ -126,17 +128,34 @@ A `needs` entry names a service. Resolution, in order:
    as `std.sys.Fs` → `Fs`, `std.sys.Dns` → `Net`, `std.tasks.Tasks` → `Scheduler`.
 2. `std.sys.Host` → the whole lazy bundle: Fs, Net, Process, Env, Stdio, Tty, Clock,
    Random, Poll, TlsRoots, Signals.
-3. `std.Unsafe` → `Unsafe`.
-4. An `extern service` → `Ffi`. `std.os.Libc` is one.
-5. Any other service: take the union over every layer that implements it, in the package
-   or anywhere in the dependency closure, resolving each layer's own `needs` the same way.
-   Cycles stop and mark the result `unknown`.
-6. Otherwise `unknown`.
+3. A *derived* standard service: `std.sys.Poll` is covered by holding any of Net, Fs,
+   Process, Tty or Ffi; `TlsRoots` by Fs; `Signals` by Process; `Caps` and
+   `HostTelemetry` by Ffi (`widen_derived_caps` in `compiler/ir/sig.blood`). It adds no
+   capability; the report lists it under `declared.derived`, and a package that holds
+   none of its bases is named in `problems`, because the compiler refuses it.
+4. `std.Unsafe` → `Unsafe`; `std.os.Libc` → `Ffi`.
+5. A pure standard service (`std.Log`, `std.mem.Arena`, `std.sys.MemFs`, the sim
+   layers): nothing.
+6. A composite layer (`layer Q = { A, B }`): expand into its members.
+7. A layer named directly: its own `needs`, resolved the same way.
+8. A service declared anywhere in the dependency closure: a layer of a standard host
+   service confers that service's capability; an `extern service` confers `Ffi`;
+   otherwise the union over every layer that implements it, each layer's own `needs`
+   resolved the same way. The result is *indirect* access: the package reaches it only
+   through a layer its caller provides.
+9. A name that resolves to nothing is `unknown`.
+
+A name already being resolved on the current path is not entered again. A layer that
+needs the service it implements (`layer ReadOnly: Db needs { Db }`, a wrapper) and a
+cycle between two services' layers are therefore followed once, and the access is the
+union of the layers on the path: it is well defined, not unknown.
+
+A service no layer in the closure implements is a *demand* on the caller and reaches
+nothing: the package's own code stays within its own `needs`, and no caller can provide
+the service until it writes a layer, which is then read like any other source.
 
 A bare name such as `needs { Sys }` is resolved against the declaring namespace, then
-its parents, then as a global name. No match, or more than one match, is `unknown`.
-
-Composite layers (`layer Q = { A, B }`) expand into their members.
+its parents, then as a global name. No match is `unknown`.
 
 ## 6. Output
 
@@ -144,113 +163,122 @@ Composite layers (`layer Q = { A, B }`) expand into their members.
 
 | Code | Meaning |
 |---|---|
-| 0 | Success. For `check`: policy satisfied. For `diff`: no new access. |
-| 1 | Findings. `check` found violations, or `diff` found new access. |
-| 2 | Usage error: unknown command or flag, missing argument. |
-| 3 | Input error: a manifest, lock, policy or baseline file is missing, unreadable or malformed. |
-| 4 | Inconclusive: the analysis is incomplete, so no verdict is possible. |
-| 5 | Internal error in bloodaudit. A bug; please report it. |
+| 0 | ok. `scan`: complete and nothing beyond a grant. `why`: the package does not reach the capability. `diff`: no new access. `check`: policy satisfied. |
+| 1 | findings. `scan`: a dependency declares access beyond its grant. `why`: the package reaches the capability. `diff`: new access. `check`: violations. |
+| 2 | usage error: unknown command or flag, missing argument, unknown capability word. |
+| 3 | input error: a manifest, lock, policy or baseline file is missing, unreadable or malformed; a package `why` does not know. |
+| 4 | inconclusive: the analysis is incomplete, so no verdict is possible. `check` is inconclusive only when `fail_on_unknown` is set. |
+| 5 | internal error in bloodaudit. A bug; please report it. |
+
+Exit 4 wins over exit 1: a report that could not be completed must not pass as clean
+because the part that was analyzed looked fine. `scan` exits 1 only for a package whose
+own declarations exceed its grant; indirect access is information, not a finding,
+because the compiler does not refuse it.
 
 ### `scan --json`
 
 ```json
 {
   "schema": 1,
-  "root": {"name": "app", "version": "0.1.0"},
+  "tool": "bloodaudit 0.1.0",
+  "root": {"name": "basic", "version": "0.1.0"},
+  "toolchain_pin": "",
   "complete": true,
   "problems": [],
   "packages": [
     {
-      "name": "schedule",
-      "version": "0.1.0",
+      "name": "relay",
+      "version": "1.0.0",
       "kind": "direct",
-      "source": {"kind": "blood", "url": "", "rev": "c3b7…", "hash": "blake3:…", "path": "pkg/schedule"},
-      "via": [["app", "schedule"]],
-      "granted": {"unlimited": false, "caps": ["Clock"], "allow_ffi": false, "allow_callbacks": []},
-      "declared": {"status": "ok", "caps": ["Clock"], "unknown": []},
-      "indirect": [],
-      "demands": [],
+      "local": false,
+      "source": {"kind": "blood", "url": "...", "rev": "...", "git_ref": "...", "hash": "blake3:...", "path": "pkg/relay"},
+      "via": [["basic", "relay"]],
+      "granted": {"unlimited": false, "caps": [], "allow_ffi": false, "allow_callbacks": [], "test_caps": [], "unlocked": false, "grant_via": []},
+      "declared": {
+        "status": "ok",
+        "caps": [],
+        "indirect": [{"cap": "Fs", "service": "relay.Store", "layer": "basic.Disk", "package": "basic", "def": "relay.save"}],
+        "indirect_caps": ["Fs"],
+        "demands": [{"service": "relay.Store", "layers": [{"layer": "basic.Disk", "package": "basic", "caps": ["Fs"]}]}],
+        "derived": [],
+        "rows": [{"def": "relay.save", "file": "relay.blood", "line": 16, "needs": ["Store"]}],
+        "in_tests": [],
+        "unknown": []
+      },
       "ffi": null,
       "implicit": [],
-      "test_caps": [],
       "has_main": false,
       "beyond_grant": [],
-      "over_granted": []
+      "over_granted": [],
+      "notes": []
     }
   ]
 }
 ```
 
-`kind` is `direct`, `transitive`, `test_only`, or `root` for the audited package itself.
-`declared.status` is `ok`, or `unknown` with reasons in `declared.unknown`.
-`source.kind` is `blood`, `git`, `path` or `workspace`. Lists are sorted. No absolute
-path, time or environment value appears in the output, so two runs on the same input
-produce the same bytes.
+`kind` is `root`, `member`, `direct`, `transitive` or `test_only`. `declared.status`
+is `ok`, or `unknown` with reasons in `declared.unknown`. `declared.caps` is what the
+package's own code names (its layers included); `indirect` is what it reaches only
+through a service it demands; `beyond_grant` is computed from `caps` alone. `rows`
+lists every definition with a `needs` row so a finding can be checked against the
+source. `ffi` is present only when the package declares or uses native code. Lists
+are sorted and no absolute path, time or environment value appears, so two runs on
+the same input produce the same bytes. Reading a baseline refuses unknown keys.
 
 ### `why <package> <capability> --json`
 
 ```json
 {
   "schema": 1,
-  "package": "schedule",
-  "capability": "Clock",
+  "package": "relay",
+  "capability": "Fs",
   "found": true,
   "evidence": [
-    {
-      "kind": "declared",
-      "definition": "schedule.retry",
-      "file": "run.blood",
-      "line": 42,
-      "needs": ["std.sys.Clock"],
-      "path": ["schedule.retry", "needs std.sys.Clock", "Clock"],
-      "callers": [["schedule.run_all", "schedule.retry"]]
-    }
-  ]
+    {"kind": "layer", "definition": "relay.save", "file": "relay.blood", "line": 16,
+     "needs": ["Store"], "path": ["relay.save", "needs Store", "via layer basic.Disk", "Fs"], "callers": []}
+  ],
+  "unknown": []
 }
 ```
 
-`kind` is `declared` (a `needs` row names the capability), `layer` (a layer of a
-demanded service needs it), `implicit` (a cap-free call such as `std.perf.now_ns`),
-`ffi` (native code), or `granted` (the lock allows it although nothing declares it).
-`callers` holds the shortest call paths from the package's public functions to the
-definition, found by matching call sites in bodies against declared functions in the
-same package. That graph is an upper bound: a call site is matched by name.
+`capability` is a capability word, `ffi` or `timer`. `kind` is `declared` (a `needs`
+row names the capability), `layer` (the row names a service whose layer needs it),
+`implicit` (a cap-free call such as `std.perf.now_ns`), `ffi` (native code), or
+`granted` (the lock allows it although nothing declares it). `callers` holds up to
+three call paths from the package's public functions to the definition, found by
+matching call sites in bodies against declared names: bare names within the caller's
+namespace, longer names by their trailing segments. That graph is an upper bound.
 
 ### `diff --baseline FILE --json`
 
 ```json
-{
-  "schema": 1,
-  "verdict": "new_access",
-  "changes": [
-    {"package": "http", "kind": "granted_caps_added", "caps": ["Process"], "from": null, "to": "0.2.0"}
-  ],
-  "incomplete": []
-}
+{"schema": 1, "verdict": "new_access", "incomplete": [],
+ "changes": [
+   {"package": "netprobe", "kind": "declared_caps_added", "caps": ["Fs"], "from": "", "to": ""},
+   {"package": "netprobe", "kind": "granted_caps_added", "caps": ["Fs"], "from": "", "to": ""},
+   {"package": "netprobe", "kind": "implicit_added", "caps": [], "from": "", "to": "timer"},
+   {"package": "netprobe", "kind": "version_changed", "caps": [], "from": "0.1.0", "to": "0.2.0"}
+ ]}
 ```
 
 Change kinds: `package_added`, `package_removed`, `version_changed`,
-`granted_caps_added`, `granted_caps_removed`, `allow_ffi_enabled`,
-`callbacks_added`, `declared_caps_added`, `declared_caps_removed`, `indirect_caps_added`,
-`implicit_added`, `ffi_started`, `unlimited_started`.
-`verdict` is `clean`, `new_access` or `incomplete`. Access-adding kinds exit 1.
+`granted_caps_added`, `granted_caps_removed`, `allow_ffi_enabled`, `callbacks_added`,
+`declared_caps_added`, `declared_caps_removed`, `indirect_caps_added`, `implicit_added`,
+`ffi_started`, `unlimited_started`. `verdict` is `clean`, `new_access` or
+`incomplete`. Changes are sorted by package, kind and capability. The baseline must
+carry the same root name and schema.
 
 ### `check --policy FILE --json`
 
 ```json
-{
-  "schema": 1,
-  "verdict": "fail",
-  "violations": [
-    {"package": "http", "rule": "cap_not_allowed", "caps": ["Process"], "message": "…"}
-  ],
-  "incomplete": []
-}
+{"schema": 1, "verdict": "fail",
+ "violations": [{"package": "relay", "rule": "cap_not_allowed", "caps": ["Fs"], "message": "relay may use .Clock but is granted or uses .Fs"}],
+ "incomplete": [{"package": "ghost", "reasons": ["its sources are not in the package cache"]}]}
 ```
 
-Rules: `cap_not_allowed` (granted or declared beyond the allowance), `ffi_not_allowed`,
-`callbacks_not_allowed`, `timer_not_allowed`. `verdict` is `pass`, `fail` or
-`incomplete`.
+Rules: `cap_not_allowed` (granted or reached beyond the allowance; `Ffi` is allowed
+through `allow_ffi`), `unlimited_not_allowed`, `ffi_not_allowed`,
+`callbacks_not_allowed`, `timer_not_allowed`.
 
 ## 7. Policy file
 
@@ -266,6 +294,8 @@ Audit {
     allow_ffi: false
     // Acknowledge that a dependency reads the cap-free timer. Default: false.
     allow_timer: false
+    // Whether a local `.Path` package without `caps` is acceptable. Default: false.
+    allow_unlimited: false
     // Fail when a package could not be fully analyzed. Default: true.
     fail_on_unknown: true
     // Also judge dependencies reachable only through test_deps. Default: false.
@@ -280,9 +310,10 @@ Audit {
 
 The default allowance is empty, so an unwritten policy grants nothing. This follows
 cargo-vet's `safe-to-run` idea: a dependency may only do what was explicitly listed.
-The two cargo-vet criteria map onto two example policies in `examples/`:
-`safe-to-run.blood` allows no native code and no network; `safe-to-deploy.blood` is
-stricter and also refuses process, environment and timer access.
+The two cargo-vet criteria map onto the example policies in `examples/`:
+`safe-to-run.blood` allows the clock and nothing else; `safe-to-deploy.blood` holds the
+same line and names the few packages that may talk to the world; `allow-native.blood`
+is for a project that has read the native code it links.
 
 ## 8. What bloodaudit can not detect
 
@@ -291,9 +322,11 @@ stricter and also refuses process, environment and timer access.
    The generated code lands in the application's package and runs with its authority.
 2. **Native behavior.** `ffi` is reported as native and unknown. What the native code
    does is not analyzed.
-3. **Caller-passed authority.** A callback or a provided layer runs with the caller's
-   authority. bloodaudit lists the services a package demands; it does not know what the
-   application provides for them.
+3. **Caller-passed authority.** A provided layer runs with the caller's authority.
+   bloodaudit follows a demanded service through every layer of it in the closure,
+   including layers the application writes, and reports what they need. A service no
+   layer in the closure implements is listed as a demand and reaches nothing; a layer
+   written later is read on the next run.
 4. **Compiler and checker bugs.** The ownership checker has known gaps. If the compiler
    accepts a program it should not, no source tool sees it.
 5. **Availability.** CPU, memory and allocation use, traps and hangs.
@@ -302,24 +335,47 @@ stricter and also refuses process, environment and timer access.
 7. **Exfiltration over allowed channels.** A package allowed both files and network can
    send what it reads. `scan` marks the combination `fs_and_net` so a reader notices it.
 8. **A tampered package cache.** The declared view comes from cached sources, which
-   bloodaudit does not verify against the lock's tree hash. The granted view is
-   unaffected because it comes from the lock.
+   bloodaudit does not verify against the lock's `hash`. The granted view is unaffected
+   because it comes from the lock. Run `blood pkg fetch` from a trusted state first.
 9. **Conditional code.** Code under `@target(os: ..)` or a feature-like condition is
    scanned on every branch. The result is an upper bound.
 10. **Unfamiliar syntax.** The lexer knows Blood 0.0.28. Anything it can not read makes
     the file `unknown`, which fails closed but gives no detail.
 
-## 9. Verification plan
+## 9. Verification
 
-- Unit tests for the data-expression reader, the lexer, the declaration extractor and
-  the resolver.
-- Differential tests: the manifest and lock reader against `blood --json pkg info` and
-  `pkg why`, run as part of development; the `needs` extractor against every line of
-  the bundled `pkg.sig` and `std.sig`.
-- Property tests with `std.Tape` seeds for the lexer (comment and string round trips
-  never produce a token from inside a string or comment).
-- End-to-end tests over the fixture workspace: one fixture per capability, a transitive
-  case, an upgrade that adds access, malformed inputs and hiding attempts.
-- The real packages `schedule`, `http` and `crypto.awslc` scanned from the package
-  cache, with findings checked by hand against their sources.
-- `blood check`, `blood test` and `blood lint` clean.
+What was run, and what it showed (Blood 0.0.28, 2026-12-31):
+
+- `blood check`, `blood test` and `blood lint` are clean: 121 tests, 0 lint findings.
+- **Unit and property tests** for the data-expression reader (arbitrary bytes never
+  trap), the lexer (no string or comment form leaks a token; whitespace never changes
+  tokens), the declaration extractor, the resolver (resolved capabilities are canonical
+  for arbitrary needs lists), the graph loader, diff, policy, the call graph, the
+  renderer (pretty printing only adds whitespace, checked by decoding both forms) and
+  the argument parser.
+- **End-to-end tests** run every command in-process against `fixtures/` with captured
+  output and assert the exit code of each: one fixture package per capability, hiding
+  attempts (needs in comments, plain, raw, block, interpolated and C strings, and a
+  character literal), transitive access through a service the app implements, an
+  upgrade that adds access, an FFI package, the timer, a composite layer, a workspace,
+  malformed manifests, locks, policies and baselines, unfetched and unlocked packages,
+  an unlexable file, and an absolute `.Path`.
+- **Against the compiler.** `scripts/check_against_compiler.py` compares the lock and
+  manifest reading of a real project with `blood --json pkg info` for every package:
+  16 packages, 0 differences in version, hash, path, url, caps and allow_ffi.
+  `scripts/check_needs_against_sig.py` compares every public `fn` and `layer` with a
+  `needs` row in the compiler's `pkg.sig` with bloodaudit's rows: 530 definitions, 0
+  differences.
+- **Real packages, checked by hand.** A project depending on `csv config bsqlite sql
+  mcp.stdio tree_sitter tls.awslc http quic` and their transitive dependencies (16
+  packages) scans complete. Spot checks against the sources: `quic` needs `Native`,
+  `Net`, `Clock` and `Poll` and not `Fs`; `tls.io` reaches native code only indirectly
+  through `tls.awslc.Live`; `schedule` declares exactly nine `std.sys.Clock` rows.
+  Running on them found and fixed eleven defects, including a comparison `a < b` read as
+  a generic argument list, raw identifiers, byte escapes, `provide { Layer(args) }`,
+  namespace-qualified declarations, and transitive dependencies of fetched packages
+  treated as workspace members.
+
+Not verified: Windows and macOS; projects with `.Git` dependencies (the reader handles
+the shape, but no real git-backed package was audited); a tampered package cache; and
+the GitHub Actions workflow, which was written but not run.

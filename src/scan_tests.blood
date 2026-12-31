@@ -228,3 +228,13 @@ test "scan: package.blood and workspace.blood are data files, never source" {
         assert f.files == 1 && f.unknown == [] && f.defs.len() == 1 && f.defs[0].def.needs == []
     }
 }
+
+test "scan: control characters in a file name are not printed, and src must stay inside the package" {
+    assert shown_text("a\u{1b}[31m.blood") == "a?[31m.blood" && shown_text("ok/b.blood") == "ok/b.blood" && shown_text("") == ""
+    provide { std.sys.Host } {
+        for bad in ["/etc", "../out", "a/../b"] {
+            let f = read_sources("p", "nowhere", bad)
+            assert f.files == 0 && f.unknown.len() == 1 && f.unknown[0].contains("not a relative path inside the package")
+        }
+    }
+}

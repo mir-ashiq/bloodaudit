@@ -84,15 +84,21 @@ pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
 
 /// Read and extract every source file under `dir` (or its `src` subdirectory).
 pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs } {
-    let base = if src == "" || src == "." { dir } else { std.path.join(dir, src) }
     let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
+    // `src` must name a directory inside the package: never an absolute path or one
+    // that climbs out of it.
+    if src != "" && src != "." && !bloodaudit.manifest.path_confined(src) {
+        f.unknown.push("src '${shown_text(src)}' is not a relative path inside the package, so its sources were not read")
+        return f
+    }
+    let base = if src == "" || src == "." { dir } else { std.path.join(dir, src) }
     let listed = list_sources(base)
     if listed.len() == 0 { f.unknown.push("no .blood files were found under its source directory") }
     // Each file is reported relative to the package root, so `src/lib.blood` is what a reader opens.
     let texts: Vec<(str, str)> = []
     for rel in move listed {
         if texts.len() >= MAX_FILES { f.unknown.push("more than ${MAX_FILES} source files; the rest were not read"); break }
-        let shown = if src == "" || src == "." { rel } else { "${src}/${rel}" }
+        let shown = shown_text(if src == "" || src == "." { rel } else { "${src}/${rel}" })
         let bytes = try { std.sys.Fs.read(std.path.join(base, rel))? } catch {
             std.sys.IoError { kind, .. } => { f.unknown.push("${shown}: cannot be read (${kind})"); continue }
         }
@@ -115,24 +121,36 @@ pub fn read_sources_text(name: str, files: Vec<(str, str)>) -> Facts {
     f
 }
 
-/// Add one source file's declarations to `f`. `shown` is the directory the file is
-/// reported under, relative to the package root, so `src/lib.blood` is what a reader opens.
+/// A path as it may be printed: control characters, which a file name can carry, are
+/// replaced by `?` so that a package cannot send terminal escape sequences into a log.
+pub fn shown_text(path: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        out.push(if b < 0x20 || b == 0x7f { '?' } else { b })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Add one source file's declarations to `f`. `shown` is the path the file is reported
+/// under, relative to the package root, so `src/lib.blood` is what a reader opens.
 fn add_file(move f: Facts, shown: str, move text: str) -> Facts {
     f.files += 1
+    let clean = shown_text(shown)
     let parsed = match try_extract(text) {
         .Ok(d) => d,
-        .Err(e) => { f.unknown.push("${shown}:${e.line}: ${e.what}"); return f }
+        .Err(e) => { f.unknown.push("${clean}:${e.line}: ${e.what}"); return f }
     }
-    let in_test = is_test_file(shown)
+    let in_test = is_test_file(clean)
     if parsed.has_main && !in_test { f.has_main = true }
     // Service declarations are kept: the resolver needs them to know which
     // services exist. They carry no `needs` and so add nothing to a package's access.
     for d in move parsed.defs {
-        f.defs.push(DefSite { def: d, file: shown.clone(), in_test_file: in_test })
+        f.defs.push(DefSite { def: d, file: clean.clone(), in_test_file: in_test })
     }
-    for l in move parsed.timer_lines { f.timer_lines.push(Site { file: shown.clone(), line: l }) }
-    for l in move parsed.libc_lines { f.libc_lines.push(Site { file: shown.clone(), line: l }) }
-    for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: shown.clone(), line: l }) }
+    for l in move parsed.timer_lines { f.timer_lines.push(Site { file: clean.clone(), line: l }) }
+    for l in move parsed.libc_lines { f.libc_lines.push(Site { file: clean.clone(), line: l }) }
+    for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: clean.clone(), line: l }) }
     f
 }
 
