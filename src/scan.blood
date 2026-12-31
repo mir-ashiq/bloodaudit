@@ -1,0 +1,368 @@
+/// Reading a package's sources and the capability resolver. The resolver answers one
+/// question per `needs` entry: which host capabilities lie behind it? A standard host
+/// service answers directly. A user-defined service answers through its layers: the
+/// union over every layer that implements it, anywhere in the dependency closure,
+/// because the application decides which layer to provide. Anything the resolver
+/// cannot name is reported `unknown`, never as no access.
+namespace bloodaudit.scan
+
+/// A declaration with its location inside the package.
+pub struct DefSite { pub def: bloodaudit.decls.Def, pub file: str, pub in_test_file: bool }
+
+/// Everything the package's source files say.
+pub struct Facts {
+    pub name: str,
+    pub defs: Vec<DefSite>,
+    pub has_main: bool,
+    /// `file, line` pairs.
+    pub timer_lines: Vec<Site>,
+    pub libc_lines: Vec<Site>,
+    pub unsafe_lines: Vec<Site>,
+    pub unknown: Vec<str>,
+    pub files: u64,
+}
+
+pub struct Site { pub file: str, pub line: u64 }
+
+/// Limits that keep a hostile package from exhausting the auditor. Reaching one marks
+/// the package `unknown`, which fails closed.
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024
+pub const MAX_FILES: u64 = 5000
+pub const MAX_DEPTH: u64 = 32
+
+/// Whether a file name marks test code: `foo_tests.blood`, `tests.blood`, `foo_spec.blood`.
+pub fn is_test_file(name: str) -> bool {
+    name.ends_with("_tests.blood") || name == "tests.blood" || name.ends_with("_spec.blood")
+}
+
+priv fn is_blood(name: str) -> bool { name.ends_with(".blood") }
+
+/// Every `.blood` file under `dir`, as paths relative to `dir`, sorted. Hidden
+/// directories and symbolic links are not followed.
+pub fn list_sources(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let walk: Vec<str> = [""]
+    let head: u64 = 0
+    while head < walk.len() && head < MAX_FILES {
+        let rel = walk[head].clone()
+        head += 1
+        let full = if rel == "" { dir.clone() } else { std.path.join(dir.clone(), rel.clone()) }
+        let entries = try { std.sys.Fs.list(full)? } catch { std.sys.IoError { .. } => continue }
+        for e in move entries {
+            if e.name.starts_with(".") { continue }
+            let child = if rel == "" { e.name.clone() } else { "${rel}/${e.name}" }
+            if e.kind is std.sys.FileKind.Dir {
+                let depth = std.text.split(child.clone(), "/").len()
+                if depth < MAX_DEPTH { walk.push(child) }
+            } else if e.kind is std.sys.FileKind.File && is_blood(e.name.clone()) { out.push(child) }
+        }
+    }
+    sort_strings(out)
+}
+
+/// Sort strings by `std.Ord`, without a library sort-order helper.
+pub fn sort_strings(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let used: Vec<bool> = [false for _ in xs]
+    for _ in xs {
+        let best: u64 = xs.len()
+        for i in 0..xs.len() {
+            if used[i] { continue }
+            if best == xs.len() || std.Ord.cmp(xs[i].clone(), xs[best].clone()) is Ordering.Less { best = i }
+        }
+        if best == xs.len() { return out }
+        used[best] = true
+        out.push(xs[best].clone())
+    }
+    out
+}
+
+/// Read and extract every source file under `dir`.
+pub fn read_sources(name: str, dir: str, src: str) -> Facts needs { std.sys.Fs } {
+    let base = if src == "" || src == "." { dir } else { std.path.join(dir, src) }
+    let f = Facts { name: name.clone(), defs: [], has_main: false, timer_lines: [], libc_lines: [], unsafe_lines: [], unknown: [], files: 0 }
+    let files = list_sources(base)
+    if files.len() == 0 { f.unknown.push("no .blood files were found under its source directory") }
+    for rel in files {
+        if f.files >= MAX_FILES { f.unknown.push("more than ${MAX_FILES} source files; the rest were not read"); return f }
+        f.files += 1
+        let path = std.path.join(base.clone(), rel.clone())
+        let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+            std.sys.IoError { kind, .. } => { f.unknown.push("${rel}: cannot be read (${kind})"); continue }
+        }
+        if bytes.len() > MAX_FILE_BYTES { f.unknown.push("${rel}: larger than ${MAX_FILE_BYTES} bytes and not read"); continue }
+        let text = std.text.from_utf8_lossy(bytes)
+        let parsed = match try_extract(text) {
+            .Ok(d) => d,
+            .Err(e) => { f.unknown.push("${rel}:${e.line}: ${e.what}"); continue }
+        }
+        let in_test = is_test_file(rel)
+        if parsed.has_main && !in_test { f.has_main = true }
+        // Service declarations are kept: the resolver needs them to know which
+        // services exist. They carry no `needs` and so add nothing to a package's access.
+        for d in move parsed.defs {
+            f.defs.push(DefSite { def: d, file: rel.clone(), in_test_file: in_test })
+        }
+        for l in move parsed.timer_lines { f.timer_lines.push(Site { file: rel.clone(), line: l }) }
+        for l in move parsed.libc_lines { f.libc_lines.push(Site { file: rel.clone(), line: l }) }
+        for l in move parsed.unsafe_lines { f.unsafe_lines.push(Site { file: rel.clone(), line: l }) }
+    }
+    f
+}
+
+priv fn try_extract(move text: str) -> Result<bloodaudit.decls.FileDecls, bloodaudit.lex.LexError> {
+    try { .Ok(bloodaudit.decls.extract(text)?) } catch { e => .Err(e) }
+}
+
+/// A layer that implements a service, with the package it lives in.
+pub struct LayerRef { pub package: str, pub site: DefSite }
+
+/// A service declared anywhere in the closure.
+pub struct ServiceEntry { pub foreign: bool, pub package: str, pub layers: Vec<LayerRef> }
+
+/// Everything declared in the closure, indexed by qualified name.
+pub struct World {
+    pub services: Vec<(str, ServiceEntry)>,
+    pub layers: Vec<(str, LayerRef)>,
+    pub composites: Vec<(str, LayerRef)>,
+    pub facts: Vec<Facts>,
+}
+
+/// The candidates for a name written in namespace `ns`: that namespace, then each of
+/// its parents, then the bare name.
+pub fn candidates(raw: str, ns: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if ns != "" { out.push("${ns}.${raw}") }
+    let parts = std.text.split(ns, ".")
+    let n = parts.len()
+    while n > 1 {
+        let parent = std.text.join(parts[0..n - 1].to_vec(), ".")
+        out.push("${parent}.${raw}")
+        n -= 1
+    }
+    out.push(raw.clone())
+    out
+}
+
+priv fn World.find_service(w: World, raw: str, ns: str) -> Option<(str, ServiceEntry)> {
+    for c in candidates(raw, ns) {
+        for (name, entry) in w.services {
+            if name == c { return .Some((name.clone(), entry.clone())) }
+        }
+    }
+    .None
+}
+
+priv fn World.find_layer(w: World, raw: str, ns: str) -> Option<(str, LayerRef)> {
+    for c in candidates(raw, ns) {
+        for (name, l) in w.layers {
+            if name == c { return .Some((name.clone(), l.clone())) }
+        }
+        for (name, l) in w.composites {
+            if name == c { return .Some((name.clone(), l.clone())) }
+        }
+    }
+    .None
+}
+
+/// Build the world from every package's facts. The target of a layer is resolved the
+/// same way a `needs` entry is, so a layer may name its service relatively.
+pub fn build_world(move facts: Vec<Facts>) -> World {
+    let w = World { services: [], layers: [], composites: [], facts }
+    for f in w.facts {
+        for s in f.defs {
+            if s.in_test_file { continue }
+            let d = s.def
+            let qualified = if d.ns == "" { d.name.clone() } else { "${d.ns}.${d.name}" }
+            if d.kind is bloodaudit.decls.DefKind.Service || d.kind is bloodaudit.decls.DefKind.ExternService {
+                w.services.push((qualified, ServiceEntry { foreign: d.kind is bloodaudit.decls.DefKind.ExternService, package: f.name.clone(), layers: [] }))
+            } else if d.kind is bloodaudit.decls.DefKind.Layer {
+                if d.composite.len() != 0 { w.composites.push((qualified, LayerRef { package: f.name.clone(), site: s.clone() })) }
+                else { w.layers.push((qualified, LayerRef { package: f.name.clone(), site: s.clone() })) }
+            }
+        }
+    }
+    // Attach each layer to the service it implements.
+    for li in 0..w.layers.len() {
+        let lref = w.layers[li].1.clone()
+        let target = lref.site.def.target.clone()
+        if target == "" { continue }
+        for c in candidates(target, lref.site.def.ns.clone()) {
+            for si in 0..w.services.len() {
+                if w.services[si].0 == c && !w.services[si].1.foreign {
+                    w.services[si].1.layers.push(LayerRef { package: lref.package.clone(), site: lref.site.clone() })
+                }
+            }
+        }
+    }
+    w
+}
+
+/// A capability reached through a user-defined service.
+@derive(Eq)
+pub struct Indirect { pub cap: bloodaudit.caps.Cap, pub service: str, pub layer: str, pub package: str, pub def: str }
+
+/// A user-defined service a package asks its caller to provide, with the layers known
+/// in the closure and what each of them reaches.
+@derive(Eq)
+pub struct Demand { pub service: str, pub layers: Vec<LayerCaps> }
+
+@derive(Eq)
+pub struct LayerCaps { pub layer: str, pub package: str, pub caps: Vec<bloodaudit.caps.Cap>, pub foreign: bool }
+
+/// The resolved view of one package.
+pub struct Resolved {
+    /// Capabilities its own `needs` rows name directly: host services, extern services.
+    pub direct: Vec<bloodaudit.caps.Cap>,
+    pub indirect: Vec<Indirect>,
+    pub demands: Vec<Demand>,
+    /// Unresolved names and cycles, each a reason.
+    pub unknown: Vec<str>,
+    pub extern_services: Vec<str>,
+    pub uses_libc: bool,
+    pub uses_unsafe: bool,
+}
+
+priv struct Walk { w: World, path: Vec<str>, resolved: Resolved }
+
+/// Walk the `needs` list of one definition in package `pkg`, namespace `ns`.
+pub fn walk_needs(w: World, move r: Resolved, pkg: str, ns: str, def_name: str, needs: Vec<str>) -> Resolved {
+    for raw in needs {
+        r = walk_one(w, move r, pkg, ns, def_name, raw, [])
+    }
+    r
+}
+
+/// Resolve one `needs` entry. `path` holds the service names already crossed, so a
+/// cycle is reported instead of followed forever.
+pub fn walk_one(w: World, move r: Resolved, pkg: str, ns: str, def_name: str, raw: str, move path: Vec<str>) -> Resolved {
+    // 1. A standard host service, or a layer of one.
+    match bloodaudit.caps.std_service_cap(raw) {
+        .Some(c) => { if !r.direct.contains(c) { r.direct.push(c) }; return r }
+        .None => ()
+    }
+    if raw == "std.sys.Host" {
+        for c in bloodaudit.caps.host_bundle() { if !r.direct.contains(c) { r.direct.push(c) } }
+        return r
+    }
+    if raw == "std.Unsafe" { r.uses_unsafe = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; return r }
+    if raw == "std.os.Libc" { r.uses_libc = true; if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }; return r }
+    if bloodaudit.caps.std_service_is_pure(raw) { return r }
+    if raw.starts_with("std.") {
+        // A layer of a host service, such as std.sys.Clock.Fixed, confers that service.
+        let parts = std.text.split(raw, ".")
+        if parts.len() >= 3 {
+            let owner = "${parts[0]}.${parts[1]}.${parts[2]}"
+            match bloodaudit.caps.std_service_cap(owner) {
+                .Some(c) => { if !r.direct.contains(c) { r.direct.push(c) }; return r }
+                .None => ()
+            }
+            if owner == "std.sys.Host" {
+                for c in bloodaudit.caps.host_bundle() { if !r.direct.contains(c) { r.direct.push(c) } }
+                return r
+            }
+            if owner == "std.mem" || owner == "std.sim" || owner == "std.Log" || owner == "std.meta" { return r }
+        }
+        r.unknown.push("'${def_name}' needs '${raw}', which is not a standard service bloodaudit knows")
+        return r
+    }
+    // 2. A composite layer: expand into its members.
+    match w.find_layer(raw, ns) {
+        .Some((name, lref)) => {
+            if lref.site.def.composite.len() != 0 {
+                if path.contains(name) { r.unknown.push("'${def_name}' needs '${raw}', which forms a cycle through '${name}'"); return r }
+                path.push(name.clone())
+                for m in lref.site.def.composite { r = walk_one(w, move r, pkg, lref.site.def.ns.clone(), def_name, m, path.clone()) }
+                return r
+            }
+            // A layer named directly: its own needs.
+            if path.contains(name) { r.unknown.push("'${def_name}' needs '${raw}', which forms a cycle through '${name}'"); return r }
+            path.push(name.clone())
+            for n in lref.site.def.needs { r = walk_one(w, move r, lref.package.clone(), lref.site.def.ns.clone(), def_name, n, path.clone()) }
+            return r
+        }
+        .None => ()
+    }
+    // 3. A service declared in the closure.
+    match w.find_service(raw, ns) {
+        .Some((name, entry)) => {
+            if entry.foreign {
+                if !r.direct.contains(bloodaudit.caps.Cap.Ffi) { r.direct.push(bloodaudit.caps.Cap.Ffi) }
+                if !r.extern_services.contains(name.clone()) { r.extern_services.push(name.clone()) }
+                return r
+            }
+            if path.contains(name) { r.unknown.push("'${def_name}' needs '${raw}', which forms a cycle through '${name}'"); return r }
+            path.push(name.clone())
+            let demand = Demand { service: name.clone(), layers: [] }
+            if entry.layers.len() == 0 { r.unknown.push("'${def_name}' needs '${name}', which has no layer in the dependency closure, so what it reaches is unknown") }
+            for lref in entry.layers {
+                let sub = Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: false, uses_unsafe: false }
+                let lname = lref.site.def.name.clone()
+                let lq = if lref.site.def.ns == "" { lname.clone() } else { "${lref.site.def.ns}.${lname}" }
+                for n in lref.site.def.needs { sub = walk_one(w, move sub, lref.package.clone(), lref.site.def.ns.clone(), lname, n, path.clone()) }
+                for c in sub.direct { r.indirect = push_indirect(move r.indirect, c, name.clone(), lq.clone(), lref.package.clone(), def_name) }
+                for i in sub.indirect { r.indirect.push(i.clone()) }
+                for u in sub.unknown { r.unknown.push(u.clone()) }
+                let caps = sub.direct.clone()
+                for i in sub.indirect { if !caps.contains(i.cap) { caps.push(i.cap) } }
+                demand.layers.push(LayerCaps { layer: lq.clone(), package: lref.package.clone(), caps: bloodaudit.caps.sorted(caps), foreign: false })
+            }
+            r.demands = merge_demand(move r.demands, move demand)
+            return r
+        }
+        .None => r.unknown.push("'${def_name}' needs '${raw}', which bloodaudit could not resolve to any service or layer in the dependency closure")
+    }
+    r
+}
+
+priv fn merge_demand(move demands: Vec<Demand>, move d: Demand) -> Vec<Demand> {
+    for xi in 0..demands.len() {
+        if demands[xi].service == d.service {
+            for l in d.layers {
+                if !demands[xi].layers.contains(l.clone()) { demands[xi].layers.push(l.clone()) }
+            }
+            return demands
+        }
+    }
+    demands.push(d)
+    demands
+}
+
+priv fn push_cap(mut caps: Vec<bloodaudit.caps.Cap>, c: bloodaudit.caps.Cap) {
+    if !caps.contains(c) { caps.push(c) }
+}
+
+priv fn push_indirect(move out: Vec<Indirect>, c: bloodaudit.caps.Cap, service: str, layer: str, package: str, def: str) -> Vec<Indirect> {
+    for i in 0..out.len() {
+        if out[i].cap == c && out[i].service == service && out[i].layer == layer { return out }
+    }
+    out.push(Indirect { cap: c, service: service.clone(), layer: layer.clone(), package: package.clone(), def: def.clone() })
+    out
+}
+
+/// Resolve every definition of one package.
+pub fn resolve_package(w: World, f: Facts) -> Resolved {
+    let r = Resolved { direct: [], indirect: [], demands: [], unknown: [], extern_services: [], uses_libc: f.libc_lines.len() != 0, uses_unsafe: f.unsafe_lines.len() != 0 }
+    for s in f.defs {
+        if s.in_test_file { continue }
+        let d = s.def
+        if d.needs.len() == 0 { continue }
+        r = walk_needs(w, move r, f.name.clone(), d.ns.clone(), qualified(d.ns.clone(), d.name.clone()), d.needs.clone())
+    }
+    r.direct = bloodaudit.caps.sorted(r.direct)
+    r
+}
+
+pub fn qualified(ns: str, name: str) -> str { if ns == "" { name } else { "${ns}.${name}" } }
+
+/// Capabilities reached only through user services.
+pub fn Resolved.indirect_caps(r: Resolved) -> Vec<bloodaudit.caps.Cap> {
+    let out: Vec<bloodaudit.caps.Cap> = []
+    for i in r.indirect { if !out.contains(i.cap) { out.push(i.cap) } }
+    bloodaudit.caps.sorted(out)
+}
+
+/// Direct and indirect capabilities together.
+pub fn Resolved.all_caps(r: Resolved) -> Vec<bloodaudit.caps.Cap> {
+    bloodaudit.caps.sorted(bloodaudit.caps.union(r.direct.clone(), r.indirect_caps()))
+}

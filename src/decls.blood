@@ -7,7 +7,7 @@
 namespace bloodaudit.decls
 
 /// What kind of definition a row belongs to.
-@derive(Eq, Copy)
+@derive(Eq, Copy, Show)
 pub enum DefKind { Fn, Layer, Service, ExternService, ImplOp }
 
 /// A definition with a `needs` row, or one that matters for capability analysis.

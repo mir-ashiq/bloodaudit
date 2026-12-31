@@ -36,7 +36,7 @@ pub fn minus(a: Vec<Cap>, b: Vec<Cap>) -> Vec<Cap> {
     for c in a {
         if !b.contains(c) && !out.contains(c) { out.push(c) }
     }
-    out
+    sorted(out)
 }
 
 /// `a` and `b` without repeats, in canonical order.
@@ -44,7 +44,7 @@ pub fn union(a: Vec<Cap>, b: Vec<Cap>) -> Vec<Cap> {
     let out: Vec<Cap> = []
     for c in a { if !out.contains(c) { out.push(c) } }
     for c in b { if !out.contains(c) { out.push(c) } }
-    out
+    sorted(out)
 }
 
 /// The canonical order: by declaration.
@@ -95,11 +95,12 @@ pub fn host_bundle() -> Vec<Cap> {
 }
 
 /// Whether `name` is a standard service that confers no capability by itself, so that
-/// needing it is reported as a demand rather than as access.
+/// needing it is reported as a demand rather than as access. Only whole services belong
+/// here: a layer of a host service, such as `std.sys.Clock.Fixed`, confers that service's
+/// capability exactly as the service does, because the compiler charges it the same way.
 pub fn std_service_is_pure(name: str) -> bool {
     name == "std.Log" || name == "std.mem.Arena" || name == "std.sys.MemFs" || name == "std.sys.SimFs" || name == "std.sys.SimNet"
-        || name == "std.sys.Clock.Test" || name == "std.sys.Clock.Fixed" || name == "std.sys.Random.Fixed" || name == "std.sys.Fs.Empty"
-        || name == "std.sim.SimClock" || name == "std.sim.NetEnv" || name == "std.sys.Stdio.Null" || name == "std.sys.Stdio.Capture"
+        || name == "std.sim.SimClock" || name == "std.sim.NetEnv"
 }
 
 /// Whether `name` is a standard host service or bundle at all.

@@ -1,0 +1,35 @@
+namespace bloodaudit.caps
+
+test "caps: words and parsing round-trip, and Ffi is not a manifest word" {
+    for c in [Cap.Fs, Cap.Net, Cap.Process, Cap.Env, Cap.Stdio, Cap.Tty, Cap.Clock, Cap.Random, Cap.Db, Cap.Scheduler] {
+        assert parse(Cap.word(c)) is .Some(_)
+    }
+    assert parse("Ffi") is .None && parse("Network") is .None
+}
+
+test "caps: set helpers keep the canonical order and drop repeats" {
+    assert words(sorted([Cap.Net, Cap.Fs, Cap.Net])) == ["Fs", "Net"]
+    assert words(union([Cap.Net], [Cap.Fs, Cap.Net])) == ["Fs", "Net"]
+    assert words(minus([Cap.Fs, Cap.Net, Cap.Clock], [Cap.Net])) == ["Fs", "Clock"]
+    assert manifest_list([Cap.Net, Cap.Fs]) == "[.Fs, .Net]"
+}
+
+test "caps: the standard service table" {
+    assert std_service_cap("std.sys.Fs") is .Some(Cap.Fs)
+    assert std_service_cap("std.sys.Dns") is .Some(Cap.Net)
+    assert std_service_cap("std.sys.Unix") is .Some(Cap.Net)
+    assert std_service_cap("std.tasks.Tasks") is .Some(Cap.Scheduler)
+    assert std_service_cap("std.sys.Threads") is .Some(Cap.Scheduler)
+    assert std_service_cap("std.sys.Poll") is .None
+    assert std_service_cap("std.Log") is .None
+    assert words(host_bundle()) == ["Fs", "Net", "Process", "Env", "Stdio", "Tty", "Clock", "Random"]
+}
+
+test "caps: pure services carry no capability, but a host layer is not pure" {
+    assert std_service_is_pure("std.Log") && std_service_is_pure("std.mem.Arena") && std_service_is_pure("std.sys.MemFs")
+    assert !std_service_is_pure("std.sys.Clock.Fixed") && !std_service_is_pure("std.sys.Random.Fixed") && !std_service_is_pure("std.sys.Stdio.Null")
+}
+
+test "caps: files plus network can exfiltrate" {
+    assert can_exfiltrate([Cap.Fs, Cap.Net]) && !can_exfiltrate([Cap.Fs]) && !can_exfiltrate([Cap.Net, Cap.Env])
+}
