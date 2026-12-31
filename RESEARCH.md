@@ -233,3 +233,39 @@ function to declare its reachable host services.
 4. `std.json.decode` ignores unknown fields, so a policy must not be decoded with it.
 5. The compiler's rendered signatures use the same `needs { .. }` shape as the source,
    which is what makes differential testing against `pkg.sig` possible.
+
+## 10. Added while building: what the real packages taught
+
+Running the finished reader on 16 first-party packages (`http`, `quic`, `tls.awslc`,
+`tls`, `tls.io`, `bsqlite`, `sql`, `mcp.stdio`, `tree_sitter`, `config`, `csv`, `toml`,
+`mcp`, `html`, `schedule`, `jsonrpc`) corrected several assumptions in sections 2 and 6.
+Each was confirmed against the compiler's own data (`blood --json pkg info`,
+`share/skill/pkg.sig`, `compiler/ir/sig.blood`).
+
+- **Derived services.** `widen_derived_caps` (compiler/ir/sig.blood) turns the granted
+  capabilities one-way into internal bits: Net, Fs, Process, Tty or Ffi confer `Poll`;
+  Fs confers `TlsRoots`; Process confers `Signals`; Ffi confers `Caps` and
+  `HostTelemetry`. `needs { std.sys.Poll }` therefore adds no capability of its own but
+  needs one of those bases to be granted. `http` needs `Poll` in 60 public definitions.
+- **Fetched packages' dependencies.** A package's manifest writes first-party
+  dependencies as `Dep { name: "html" }` with no `source`; for a fetched package that
+  means a `.Blood` dependency, not a workspace member. `package.lock` also records each
+  package's `deps: [...]` names, and `blood pkg lock` refuses to write until the root
+  grants every transitive capability (`Grant { via: ["http", "schedule"], caps: [.Clock] }`),
+  which is the ceiling the whole design rests on.
+- **Syntax a source reader must know.** Raw identifiers (`std.r#test.Asserts`, written
+  `r#region`), byte escapes (`'\x0C'`), `provide { Layer(argument), Other } { .. }`,
+  `pub shareable service SseHub default SseHub.None { .. }`, declarations written with
+  their namespace (`layer http.Client.Live: Client`, `pub fn http.HostLookup.prewarm`),
+  and methods whose first segment is a type (`fn Wire.close`). The compiler names a
+  layer by its namespace and type: `http.Client.Live`.
+- **Recursive layers are not cycles.** `sql` declares `layer ReadOnly: Db needs { Db }`,
+  a wrapper over another `Db` layer. The access through a service is the union over
+  its layers, followed once; reporting it as unknown would have made `sql` unauditable.
+- **Services with no layer.** `http` declares `App`, `ClientStubCtrl` and others that
+  only a caller implements. They are demands; a dependency reaches nothing through
+  them until a layer exists, and that layer is then read like any other source.
+- **What `blood pkg search` publishes.** Each package's capability profile
+  (`bsqlite [Clock, Fs, Random, Stdio]`, `tls.awslc [Fs, Random, ffi]`) is the grant
+  `pkg add` requires, not what the code uses: `quic` is granted `.Fs` but no non-test
+  source needs it, and `tls.io` reaches native code only through `tls.awslc.Live`.
